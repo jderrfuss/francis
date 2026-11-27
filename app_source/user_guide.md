@@ -1,4 +1,4 @@
-Francis combines participant CSV files and calculates reaction-time and accuracy summaries by condition. Try the example below, then use the rest of this guide as a reference.
+Francis combines participant CSV files and calculates summaries by condition, such as mean RTs, error rates and counts. Try the example below, then use the rest of this guide as a reference.
 
 ## Getting Started
 
@@ -63,7 +63,9 @@ Load configuration files saved by Francis from sources you trust. After loading,
 
 Files that fail validation are not applied. Obtain a fresh copy saved by Francis. Review any missing-column warnings before applying a partial match to your dataset.
 
-Selecting a settings file validates it but does not apply it. Click **Apply Settings**; **Settings applied successfully.** then appears below the button. For a partial match, the confirmation says that available settings were applied and missing columns were skipped. Choosing another settings file clears the previous confirmation.
+Settings files saved before Sums and Counts had their own tabs load as well: their Sum and Count blocks move to the Sums and Counts tabs, with the same output column names, and a note lists each moved block. The Counts tab has no outlier rejection, so a Count block that used it loads without it, and the note says so.
+
+Selecting a settings file validates it but does not apply it. Click **Apply Settings**; **Settings applied successfully.** then appears below the button. For a partial match, missing columns are removed from the selections that use them. Check grouping columns in particular: a block may then be calculated over fewer conditions (e.g. by `choice` alone instead of `choice` × `site`). The one exception is a Counts block's **Count only trials with a value in** column: it is kept, and the block waits until the column is available or you choose another. Choosing another settings file clears the previous confirmation.
 
 ### Replacing a Dataset
 
@@ -118,9 +120,9 @@ The ZIP archive contains 10 PsychoPy output files — one per participant. One p
 
 After uploading the ZIP archive, load the example `.json` settings file using **Load Configuration** in the sidebar, then click **Apply Settings**. The configuration sets up the following pipeline:
 
-1. **Data Preprocessing** — an Extreme Value Rejection block discards trials with an RT below 0.15 s or above 2.0 s.
-2. **Reaction Times** — mean correct-trial RT per condition (congruency × distance), using **Exclude error trials**, with MAD-based outlier rejection (3 MADs), converted to milliseconds.
-3. **Error Rates** — percentage accuracy per condition (congruency × distance).
+1. **Preprocessing** — an Extreme Value Rejection block discards trials with an RT below 0.15 s or above 2.0 s.
+2. **Averages** — mean correct-trial RT per condition (congruency × distance), using **Exclude error trials**, with MAD-based outlier rejection (3 MADs), converted to milliseconds.
+3. **Proportions** — percentage accuracy per condition (congruency × distance).
 
 Click **Run Analysis & Prepare Downloads** to produce the output CSV.
 
@@ -154,7 +156,7 @@ This field was previously called **Additional Columns to Keep**. Existing saved 
 
 ### 2. Global Filters
 
-Global filters remove entire rows from the dataset before any analysis runs. They are applied first — before the preprocessing blocks in the Data Preprocessing tab.
+Global filters remove entire rows from the dataset before any analysis runs. They are applied first — before the preprocessing blocks in the Preprocessing tab.
 
 **2.1 Minimum Row Number Filter**
 Enable this if a completed experiment always produces a fixed number of rows. Any file with fewer rows than the threshold is excluded entirely — a quick way to drop participants who quit early.
@@ -186,14 +188,14 @@ When checked, Francis adds diagnostic columns to the output. These are useful fo
 - `_trls_pre_filter` — trials matching the condition before the trial filter was applied.
 - `_trls_rejected_by_filter` — trials removed by the trial filter.
 - `_trls_post_filter` — trials remaining after the trial filter.
-- `_trls_excluded_dv` — trials dropped because the dependent variable was missing (and, for Mean/Median with *Exclude trials where the DV is 0* enabled, zero). RT blocks only.
+- `_trls_excluded_dv` — trials dropped because the dependent variable was missing (and, for Mean/Median with *Exclude trials where the DV is 0* enabled, zero), or, in the Counts tab, because the trial had no value in the column chosen under *Trials to Count*. Averages, Sums and Counts blocks only.
 - `_lower` / `_upper` — the computed outlier boundaries.
-- `_trls_outlier` — trials removed as outliers (RT blocks only).
+- `_trls_outlier` — trials removed as outliers (Averages and Sums blocks only).
 - `_trls_final` — trials used to compute the final value.
 
-For RT blocks these reconcile: `_trls_pre_filter − _trls_rejected_by_filter = _trls_post_filter`, and `_trls_post_filter − _trls_excluded_dv − _trls_outlier = _trls_final`.
+For Averages, Sums and Counts blocks these reconcile: `_trls_pre_filter − _trls_rejected_by_filter = _trls_post_filter`, and `_trls_post_filter − _trls_excluded_dv − _trls_outlier = _trls_final`. Where `_trls_outlier` is absent or empty — in the Counts tab, with outlier rejection off, or for a condition with fewer than 4 trials — count it as 0.
 
-Global counts are also added once per participant: `trls_total`, `trls_missing`, `trls_extreme_global`, `trls_valid_global`.
+Global counts are also added once per participant: `trls_missing` and `trls_extreme_global` always, and `trls_total` and `trls_valid_global` when the analysis includes an Averages, Sums or Counts block.
 
 ---
 
@@ -203,7 +205,7 @@ Global counts are also added once per participant: `trls_total`, `trls_missing`,
 Downloads all current settings — filter choices, analysis blocks, grouping options — as a JSON file. Load it in a future session to restore your exact configuration without re-entering everything by hand.
 
 **Run Analysis & Prepare Downloads**
-Runs the active Reaction Time and Error Rate analysis blocks and prepares one ZIP. For example, `francis_analysis_2026-11-12_14-35-09.zip` extracts to `francis_analysis_2026-11-12_14-35-09/` with three files.
+Runs the active analysis blocks of all four analysis tabs (Averages, Proportions, Sums, Counts) and prepares one ZIP. For example, `francis_analysis_2026-11-12_14-35-09.zip` extracts to `francis_analysis_2026-11-12_14-35-09/` with three files.
 
 - `results.csv` contains one row per participant and one column per condition.
 - `settings_report.md` describes the analysis and records the upload name, SHA-256, row counts, build, and runtime.
@@ -217,7 +219,7 @@ If a preprocessing edit makes a selected column unavailable, Francis keeps the s
 
 ---
 
-## Data Preprocessing Tab
+## Preprocessing Tab
 
 Preprocessing blocks remove unwanted rows or create new columns. They run in the order you define them, after the Global Filters in the sidebar. Add as many blocks as needed using the **(+) Add New Block** button. Blocks can be deleted individually if more than one exists.
 
@@ -268,7 +270,7 @@ Creates a new column by assigning values based on conditions. Each rule pairs a 
 4. Add as many rules as needed.
 5. Enter a **Default value** for rows that match none of the rules (e.g. `switch`). In Number mode, leave an output or default blank to record a missing value.
 
-The resulting column is immediately available as a grouping variable in the Reaction Times and Error Rates tabs, or as an input to later preprocessing blocks.
+The resulting column is immediately available as a grouping variable in the analysis tabs, or as an input to later preprocessing blocks.
 
 *Example — task-switching:*
 
@@ -370,7 +372,7 @@ Removes entire trials (rows) where a selected column contains an unwanted value.
 
 A trial is removed if *any* of the selected conditions is met in *any* of the selected columns.
 
-> **Tip — accuracy analyses:** Trials removed here are absent from *all* subsequent analyses, including error rate denominators. If you want no-response trials to remain in error rate calculations (so they can be counted as errors or excluded selectively), use the **Exclude trials with no response** option in the Error Rates tab instead of removing them here.
+> **Tip — accuracy analyses:** Trials removed here are absent from *all* subsequent analyses, including error rate denominators. If you want no-response trials to remain in error rate calculations (so they can be counted as errors or excluded selectively), use the **Exclude trials with no response** option in the Proportions tab instead of removing them here.
 
 ---
 
@@ -392,7 +394,7 @@ Rows where the selected column is `NaN` — or holds a non-numeric value, which 
 
 > **Units:** Francis does not convert units during preprocessing. If your data are in seconds, set Min and Max in seconds. If they are in milliseconds, set them in milliseconds.
 
-> **Scope:** Extreme value rejection is a global preprocessing step — it removes rows from the dataset for *all* subsequent analyses, both RT and Error Rate. This means those trials are also absent from error rate denominators. For example, a very slow correct response that exceeds Max RT will not be counted in the error rate denominator. If this is undesirable, omit this block and apply the bounds only within specific RT analysis blocks using the **Trial Filter** field (e.g. `key_resp_rt >= 0.15 and key_resp_rt <= 4.0`).
+> **Scope:** Extreme value rejection is a global preprocessing step — it removes rows from the dataset for *all* subsequent analyses, in every analysis tab. This means those trials are also absent from error rate denominators. For example, a very slow correct response that exceeds Max RT will not be counted in the error rate denominator. If this is undesirable, omit this block and apply the bounds only within specific Averages or Sums blocks using the **Trial Filter** field (e.g. `key_resp_rt >= 0.15 and key_resp_rt <= 4.0`).
 
 **Block ordering matters:** Place Extreme Value Rejection blocks after any New Column — Arithmetic blocks whose output you still want to be available (columns created before a row-removal block survive into subsequent blocks). Place them before the analysis tabs run.
 
@@ -404,9 +406,11 @@ At the bottom of the tab, **Prepare Preprocessed Data (.csv)** builds a CSV of t
 
 ---
 
-## Reaction Times Tab
+## Averages Tab
 
-Each **Analysis Block** computes a summary measure (mean, median, sum, or count) for each combination of condition values. Add additional blocks using **(+) Add New Analysis Block** if you need to analyse the same or different variables with different settings.
+Each **Analysis Block** computes the mean or median of a column — typically an RT column — for each combination of condition values. Add additional blocks using **(+) Add New Analysis Block** if you need to analyse the same or different variables with different settings.
+
+The analysis tabs are organised by what they compute: **Averages** (mean, median), **Proportions** (e.g. error rates), **[Sums](#sums-tab)** and **[Counts](#counts-tab)**. In earlier versions, Sums and Counts were part of this tab (then called *Reaction Times*). Settings files from those versions move such blocks to their new tabs when loaded, and the output column names stay the same.
 
 Each block has five sections:
 
@@ -432,14 +436,12 @@ When condition values are numbers, they can be hard to identify in the output. T
 
 Choose the column to summarise (typically an RT column). The **Show only RT columns** toggle shortens the list to columns ending in `_rt` or `.rt`. Uncheck it to see all columns.
 
-Select `(None)` to count the trials in each condition without summarising any column. The summary measure is then fixed to Count, and outlier rejection and **Exclude Error Trials** are unavailable because both need a dependent variable. See [Counting Responses and Other Values](#counting-responses-and-other-values).
-
 ---
 
 ### Exclude Trials from Analysis
 
 **Exclude Error Trials**
-Tick this to analyse correct trials only. Francis removes trials whose value in the accuracy column is 0, using the PsychoPy accuracy column that matches the dependent variable (for example `key_resp_corr` for `key_resp_rt`). This is exactly the same as adding `key_resp_corr != 0` to the trial filter. The option is available when the dependent variable ends in `_rt` and a matching `_corr` column exists, so not with the dependent variable set to `(None)`; use the trial filter there instead (e.g. `key_resp_corr == 1`). It is off by default, and configurations saved before it existed load with it off.
+Tick this to analyse correct trials only. Francis removes trials whose value in the accuracy column is 0, using the PsychoPy accuracy column that matches the dependent variable (for example `key_resp_corr` for `key_resp_rt`). This is exactly the same as adding `key_resp_corr != 0` to the trial filter. It is a shortcut for PsychoPy data, available when the dependent variable ends in `_rt` and a matching `_corr` column exists. For data from other software, use the trial filter instead, e.g. `accuracy == 1` (with your accuracy column's name). It is off by default, and configurations saved before it existed load with it off.
 
 **Trial Filter**
 A pandas query expression applied within each condition, after all global and preprocessing filters. Use this to restrict the analysis to specific trials. If **Exclude Error Trials** is ticked, a trial must pass both.
@@ -450,14 +452,14 @@ A pandas query expression applied within each condition, after all global and pr
 
 See the **Trial Filter — Syntax Reference** section below for full details.
 
-Below the filter, Francis shows how many trials it removes, for example *The trial filter removes 1,448 of 5,760 trials (25.1%). Removed per participant: 8.0–61.0% (highest: participant 7).* The range is given per row of the results: per participant when files are merged by participant ID, otherwise per file. It is left out when there is only one. The counts include only trials the block can use (trials with a value in every grouping column). With **Exclude Error Trials** ticked, the summary shows both steps, for example *Excluding error trials removes 412 of 5,760 trials (7.2%). The trial filter then removes 1,036 more (19.4%).* The filter's share is of the trials left after excluding errors. "The trial filter then removes no further trials" means the filter repeats what the checkbox already does. A filter that removes every trial is reported as a problem, and the analysis will not run until it is fixed.
+Below the filter, Francis shows how many trials it removes, for example *The trial filter removes 1,448 of 5,760 trials (25.1%). Removed per participant: 8.0–61.0% (highest: participant 7).* The range is given per row of the results: per participant when files are merged by participant ID, otherwise per file. It is left out when there is only one. The counts include only trials the block can use (trials with a value in every grouping column). With **Exclude Error Trials** ticked, the summary shows both steps, for example *Excluding error trials removes 412 of 5,760 trials (7.2%). The trial filter then removes 1,036 more (19.4%).* The filter's share is of the trials left after excluding errors. "The trial filter then removes no further trials" means the filter repeats what the checkbox already does. A filter that removes every trial is reported as a problem, and the analysis will not run until it is fixed. If a filter can't be applied to a participant's trials (for example because it names a column that doesn't exist), that participant's results for the block are left empty and a warning names the problem.
 
 **Outlier Rejection**
 Enable with the **Enable outlier rejection** checkbox. Two settings appear:
 
 *Scope:*
 - **Per Condition** — outlier bounds are calculated from the data within each condition separately.
-- **Global (Participant Level)** — bounds are calculated from all of a participant's valid trials for the dependent variable (or from trials matching the Trial Filter, if one is set). The same bounds are then applied to every condition. Use this when you want a single, stable reference per participant regardless of condition.
+- **Global (Participant Level)** — bounds are calculated from all of a participant's valid trials for the dependent variable (or from trials matching the Trial Filter, if one is set). The same bounds are then applied to every condition. Use this when you want a single, stable reference per participant regardless of condition. If the Trial Filter can't be applied to a participant's trials, the bounds aren't calculated from all trials instead: that participant's result is left empty, with a warning.
 
 *Method:*
 | Method | Threshold parameter | Notes |
@@ -486,59 +488,35 @@ An optional short label appended to every output column name for this block. Use
 |---|---|
 | Mean | Arithmetic mean. Trials with `NaN` are excluded; trials with a value of 0 are excluded by default (see below). |
 | Median | Median. Trials with `NaN` are excluded; trials with a value of 0 are excluded by default (see below). |
-| Sum | Sum of all values. **Includes zeros** — valid for cumulative scores or questionnaire totals where 0 is a meaningful response. |
-| Count | Number of trials remaining after all filtering that have a value in the DV. The DV may hold numbers or text (e.g. choices `a`/`b` or key names); trials with an empty DV, `NaN` or `None` do not count. With the DV set to `(None)`, every trial counts. A condition without trials is reported as 0. Outlier rejection needs numbers, so it is skipped for a DV that contains text. |
 
-> Mean, Median, and Sum need numbers. If the DV column has no numeric values at all, Francis leaves these results empty and says so above the results table.
+> Mean and Median need numbers. If the DV column has no numeric values at all, or is empty, Francis warns in the block as soon as you select it; the results would be empty. To count responses in such a column, use the [Counts](#counts-tab) tab.
 
 > Negative values are always included, for all measures. Log-transformed RTs and difference scores are legitimately negative, so they enter the summary like any other value.
 
-> If there is only a single observation per condition, Mean, Median, and Sum all return that value directly.
+> If there is only a single observation per condition, Mean and Median return that value directly.
 
 **Exclude trials where the DV is 0** *(Mean and Median only)*
-Ticked by default. For raw RT columns, an RT of 0 is physically impossible and usually indicates a recording error, so such trials are excluded before the summary measure and the outlier bounds are computed. Untick this if 0 is a meaningful value for your dependent variable — for example difference scores, or log-transformed values (ln of an RT of exactly 1 s is 0). Zeros are always included for Sum and Count, where 0 is often a valid data point (e.g. a Likert scale item scored 0).
+Ticked by default. For raw RT columns, an RT of 0 is physically impossible and usually indicates a recording error, so such trials are excluded before the summary measure and the outlier bounds are computed. Untick this if 0 is a meaningful value for your dependent variable — for example difference scores, or log-transformed values (ln of an RT of exactly 1 s is 0). The Sums and Counts tabs always include zeros, where 0 is often a valid data point (e.g. a Likert scale item scored 0).
 
 **Convert s to ms**
 If your RT column is in seconds (PsychoPy's default), tick this to convert the final mean or median to milliseconds. Francis computes the summary in seconds, multiplies it by 1,000, then rounds once to the nearest millisecond. Exact halfway values round to the even integer. For example, 450.5 ms rounds to 450 ms and 451.5 ms rounds to 452 ms. Reported outlier bounds are also converted to milliseconds.
 
 **Minimum trials per condition**
-If the number of valid trials in a condition — after all filtering and outlier rejection — falls below this value, the result is set to `NaN` rather than computing a potentially unreliable summary. Default is 1 (no minimum enforced). Not used for Count, where the number of trials is the result itself: a condition without trials is reported as 0.
-
----
-
-### Counting Responses and Other Values
-
-To count how often each value of a column occurs, for example how often each participant chose each of eight response options, one block is enough:
-
-1. Under **Define Conditions**, select the column whose values you want to count (e.g. `choice`).
-2. Under **Select Dependent Variable**, select `(None)`.
-3. Click **▶ Preview Results**.
-
-Francis produces one column per value found in the data, for example `a_count`, `b_count`, … `h_count`, or `choiceA_count` and so on with **Include column names in output** ticked. A participant who never chose an option gets 0 for it. Values can be numbers or text.
-
-*Variations:*
-
-- **Count per block or condition:** select a second column under Define Conditions, e.g. `block` and `choice` for one count per block and option.
-- **Count only some trials:** use the trial filter, e.g. `key_resp_corr == 1` to count correct trials only, or `key_resp_rt <= 2` to count responses given within 2 seconds.
-- **Count only trials with a value in a column:** instead of `(None)`, select that column as the dependent variable. For example, with `key_resp_rt` as the dependent variable, trials without a response (an empty RT) are not counted.
-
-*Proportions instead of counts:* if `choice` is the only condition column, divide each count by the participant's number of trials. Tick **Include trial counts and outlier limits** in the sidebar to add this number (`trls_valid_global`) to the results. For the proportion of one or two specific options, the Error Rates tab computes it directly: set the target column to `choice`, the numerator to the option (e.g. `a`), and the denominator to all options (e.g. `a, b, c, d, e, f, g, h`). That tab needs one block per option, so for many options counting them here is quicker.
-
----
+If the number of valid trials in a condition — after all filtering and outlier rejection — falls below this value, the result is set to `NaN` rather than computing a potentially unreliable summary. Default is 1 (no minimum enforced).
 
 ### Conditions Preview
 
 Once you have selected at least one grouping column and a dependent variable, a preview table appears showing the output column names Francis will produce and the filter logic used for each condition. Use this to verify that conditions are defined as intended before running the analysis.
 
-**▶ Preview Results** — runs the RT analysis and displays the results in a table below the blocks. Use this to check your analysis interactively. The full export (combined with Error Rates) is prepared by clicking on the **Run Analysis & Prepare Downloads** button in the sidebar.
+**▶ Preview Results** — runs the analysis in this tab and displays the results in a table below the blocks. Use this to check your analysis interactively. The full export (combined with the other analysis tabs) is prepared by clicking on the **Run Analysis & Prepare Downloads** button in the sidebar.
 
 Below the table, a summary for each block shows how many trials each step removed, for example *12,000 trials → error trials −840 (7.0%) → trial filter −608 (5.4%) → missing values −12 (0.1%) → outliers −212 (2.0%) → 10,328 analysed*, followed by the range per participant or file. Each percentage refers to the trials remaining before that step. For the counts per participant and condition, tick **Include trial counts and outlier limits** in the sidebar.
 
 ---
 
-## Error Rates Tab
+## Proportions Tab
 
-Each **Analysis Block** computes a ratio: the number of trials matching a numerator criterion divided by the number of trials matching a denominator criterion. The result can represent error rates, accuracy rates, or any other proportion.
+Each **Analysis Block** computes a ratio: the number of trials matching a numerator criterion divided by the number of trials matching a denominator criterion. The result can represent error rates, accuracy rates, or any other proportion. (Earlier versions called this tab *Error Rates*.)
 
 Each block has five sections:
 
@@ -546,9 +524,9 @@ Each block has five sections:
 
 ### Define Conditions
 
-Works identically to the RT tab. Select the column(s) whose values define your conditions, or select `(None)` for an overall rate across all trials.
+Works identically to the Averages tab. Select the column(s) whose values define your conditions, or select `(None)` for an overall rate across all trials.
 
-**Include column names in output** also works the same way as in the RT tab.
+**Include column names in output** also works the same way as in the Averages tab.
 
 ---
 
@@ -589,13 +567,13 @@ When unticked (default), all trials with the target column values you specified 
 
 ### Exclude Trials from Analysis
 
-An optional pandas query expression applied before counting, equivalent to the Trial Filter in the RT tab.
+An optional pandas query expression applied before counting, equivalent to the Trial Filter in the Averages tab.
 
 *Example:* `block == 2` — only count trials from block 2
 
 See the **Trial Filter — Syntax Reference** section below.
 
-As in the RT tab, Francis shows below the filter how many trials it removes. When **Exclude trials with no response** is ticked, these counts start after the no-response trials have been removed.
+As in the Averages tab, Francis shows below the filter how many trials it removes. When **Exclude trials with no response** is ticked, these counts start after the no-response trials have been removed.
 
 ---
 
@@ -613,7 +591,64 @@ As in the RT tab, Francis shows below the filter how many trials it removes. Whe
 
 Appears once you have selected at least one grouping column and a target column. Shows the output column names and the filter logic for each condition.
 
-**▶ Preview Results** — runs the Error Rate analysis and displays results below the blocks. As in the RT tab, a summary for each block follows the table: trials without a response (when excluded), trials removed by the trial filter, trials whose value is not one of the denominator values, and the number of trials in the denominator.
+**▶ Preview Results** — runs the analysis in this tab and displays results below the blocks. As in the Averages tab, a summary for each block follows the table: trials without a response (when excluded), trials removed by the trial filter, trials whose value is not one of the denominator values, and the number of trials in the denominator.
+
+---
+
+## Sums Tab
+
+Each **Analysis Block** adds up the values of a column for each combination of condition values — for example points won, or the items of a questionnaire. The block works like an [Averages](#averages-tab) block, with the same Define Conditions, Select Dependent Variable and Exclude Trials from Analysis sections (including **Exclude Error Trials** and outlier rejection), with these differences:
+
+- The measure is always Sum. Output columns end in `_sum`, e.g. `congruent_points_sum`.
+- **Zeros are included**, since 0 is often a valid score. Trials with `NaN` are skipped.
+- There is no conversion to milliseconds.
+- **Minimum trials per condition** works as in the Averages tab: below the minimum, the result is `NaN`. A condition with no trials and a minimum of 1 is therefore `NaN`, not 0.
+
+Sum needs numbers. If the column has no numeric values at all, or is empty, Francis warns in the block as soon as you select it; the results would be empty.
+
+---
+
+## Counts Tab
+
+Each **Analysis Block** counts the trials in each combination of condition values. The values can be numbers or text, so the tab can count, for example, how often each participant chose each response option.
+
+### Counting Responses and Other Values
+
+To count how often each value of a column occurs, for example how often each participant chose each of eight response options:
+
+1. Under **Define Conditions**, select the column whose values you want to count (e.g. `choice`).
+2. Click **▶ Preview Results**.
+
+Francis produces one column per value found in the data, for example `a_count`, `b_count`, … `h_count`, or `choiceA_count` and so on with **Include column names in output** ticked. A participant who never chose an option gets 0 for it.
+
+*Variations:*
+
+- **Count per block or condition:** select a second column under Define Conditions, e.g. `block` and `choice` for one count per block and option.
+- **Count only some trials:** use the trial filter, e.g. `key_resp_corr == 1` to count correct trials only, or `key_resp_rt <= 2` to count responses given within 2 seconds.
+- **Count only trials with a value in a column:** see *Trials to Count* below.
+
+*Proportions instead of counts:* first decide what the percentage should be of.
+
+- **Share of all trials** (including trials without a choice, e.g. no response): divide each count by the participant's number of trials. Tick **Include trial counts and outlier limits** in the sidebar to add this number (`trls_valid_global`) to the results.
+- **Share of the choices made**: divide each count by the sum of the option counts (`a_count + b_count + …`). Trials without a choice are then left out.
+
+For example, a participant with two trials, one choice `a` and one blank, has 50% `a` among all trials but 100% `a` among the choices made. The [Proportions](#proportions-tab) tab computes the share of the choices made directly: set the target column to `choice`, the numerator to the option (e.g. `a`), and the denominator to all options (e.g. `a, b, c, d, e, f, g, h`). That tab needs one block per option, so for many options counting them here is quicker. Use the same trial filter in both routes so they count the same trials.
+
+### Define Conditions
+
+Works as in the Averages tab. Select `(None)` to count all trials of each participant (or file) in one column.
+
+### Trials to Count
+
+**Count only trials with a value in** — leave this at `(None)` to count every trial. Choose a column to count only the trials with a value in it: trials whose value is empty, `NaN` or `None` are not counted (ignoring upper/lower case and spaces). A response option that is literally called `None` or `NaN` is therefore treated as missing — give such options different codes. For example, choose `key_resp_rt` to count the trials with a response. The column's name is then part of the output names, e.g. `a_key_resp_rt_count`.
+
+### Exclude Trials from Analysis
+
+**Trial Filter** and **Condition Name Suffix** work as in the Averages tab. To count correct trials only, use a filter such as `key_resp_corr == 1`. The tab has no outlier rejection.
+
+### Output
+
+A condition without trials is reported as **0**, not `NaN` — for example a response option that one participant never chose. Conditions are the value combinations that occur in the data after the trial filter, so a value that never occurs for anyone gets no column at all. There is no minimum number of trials, since the count is itself the number of trials. For the conditions preview and **▶ Preview Results**, see the Averages tab.
 
 ---
 
@@ -670,9 +705,9 @@ To reload a configuration in a future session:
 1. Upload your data as usual.
 2. Expand **Load Configuration** in the sidebar (visible after data is uploaded).
 3. Upload the `.json` file.
-4. Click **Apply Settings** and look for **Settings applied successfully.** below the button. A partial match confirms that available settings were applied and missing columns were skipped.
+4. Click **Apply Settings** and look for **Settings applied successfully.** below the button. For a partial match, the confirmation repeats that missing columns were removed from the selections that use them (check grouping columns), and that a Counts block missing its **Count only trials with a value in** column waits for it.
 
-> If columns referenced in the configuration are missing from the current dataset (e.g. a different experiment version), Francis warns you and skips those settings rather than crashing.
+> If columns referenced in the configuration are missing from the current dataset (e.g. a different experiment version), Francis lists them and loads the rest, as described in step 4.
 
 ---
 
@@ -682,7 +717,7 @@ The downloaded CSV has this column order:
 
 1. **Participant/metadata** — participant ID if selected, any optional Metadata Columns in Results, and the source filename in either grouping mode. Each selected column appears once.
 2. **Global trial counts** — `trls_total`, `trls_missing`, `trls_extreme_global`, `trls_valid_global` (only if *Include trial counts* is checked).
-3. **Analysis results** — one column per condition per analysis block, from RT blocks first then Error Rate blocks.
+3. **Analysis results** — one column per condition per analysis block, in tab order: Averages, Proportions, Sums, Counts.
 4. **Diagnostic counts** — per-condition counts and outlier bounds (only if *Include trial counts* is checked).
 
 ---
@@ -703,7 +738,7 @@ Either (a) the participant had no trials matching that condition after filtering
 
 **My error rate denominator is lower than expected.**
 
-Check whether a **Missing Data Removal** block is removing no-response trials. If non-responses should enter the denominator (so they can be counted as errors), remove the RT column from the Missing Data Removal block. Then use the **Exclude trials with no response** option in the Error Rates tab to handle non-responses selectively: untick it to count them as errors, or tick it to exclude them from both numerator and denominator.
+Check whether a **Missing Data Removal** block is removing no-response trials. If non-responses should enter the denominator (so they can be counted as errors), remove the RT column from the Missing Data Removal block. Then use the **Exclude trials with no response** option in the Proportions tab to handle non-responses selectively: untick it to count them as errors, or tick it to exclude them from both numerator and denominator.
 
 **Outlier rejection was skipped for some conditions.**
 
@@ -711,8 +746,8 @@ Francis requires at least 4 valid trials to compute reliable outlier bounds. Con
 
 **I want to apply extreme-value bounds to RT analyses only, not to error rate denominators.**
 
-Omit the Extreme Value Rejection block from the Data Preprocessing tab. Instead, add a Trial Filter expression inside each RT block (e.g. `key_resp_rt >= 0.15 and key_resp_rt <= 4.0`). The bounds will apply only to those RT analyses and will not affect error rate counts.
+Omit the Extreme Value Rejection block from the Preprocessing tab. Instead, add a Trial Filter expression inside each Averages block (e.g. `key_resp_rt >= 0.15 and key_resp_rt <= 4.0`). The bounds will apply only to those RT analyses and will not affect error rate counts.
 
-**Can I compute something other than error rates in the Error Rates tab?**
+**Can I compute something other than error rates in the Proportions tab?**
 
 Yes. The tab computes any ratio of the form *numerator trials ÷ denominator trials*. For example, to compute the proportion of trials that were incongruent, set the target column to `congruency`, numerator to `incongruent`, and denominator to `congruent, incongruent`.

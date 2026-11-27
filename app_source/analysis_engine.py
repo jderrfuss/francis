@@ -171,6 +171,14 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
             fmap = dict(zip(first[group_col], first[k]))
             keep_vals[k] = [fmap[p] for p in pids]
 
+    # Text DVs are classified once per analysis, not once per condition.
+    dv_kinds = {}
+
+    def dv_kind_of(column):
+        if column not in dv_kinds:
+            dv_kinds[column] = ns['dv_kind'](df[column])
+        return dv_kinds[column]
+
     # Per-condition results, as plain per-participant lists.
     per_cond = []
     skipped_items_by_pid = [[] for _ in range(G)]
@@ -186,12 +194,17 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
             if mode == "RT":
                 c_dv, c_meas = row['Dependent_Var'], row['Measure']
                 no_dv = c_dv == NO_DV
+                text_count = False
                 if no_dv:
                     c_meas = "Count"
-                # Per-group to_numeric can infer different types for text DVs.
-                # The original path preserves those coercion/precision rules.
                 elif not pd.api.types.is_numeric_dtype(df[c_dv].dtype):
-                    raise ValueError("Dependent variable requires per-participant coercion")
+                    # A Count only needs to know which trials have a value, so a
+                    # text DV runs here too (and gets the trial summary). Other
+                    # measures, and outlier bounds, keep the original path's
+                    # per-participant coercion and precision rules.
+                    if c_meas != "Count" or bool(row.get('enable_outliers', False)):
+                        raise ValueError("Dependent variable requires per-participant coercion")
+                    text_count = True
                 do_outlier = bool(row.get('enable_outliers', False)) and not no_dv
                 o_scope = row.get('outlier_scope', 'Per Condition')
                 o_method = row.get('outlier_method', 'Standard Deviation (SD)')
@@ -215,9 +228,15 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
                     elif row.get('Factor_Logic'):
                         r["pre"] = _count(codes_for(safe_query(df, row['Factor_Logic'])), G)
                 r["stage"] = 1
-                # No DV: every trial in the condition counts.
-                v = (pd.Series(1.0, index=cond.index) if no_dv
-                     else pd.to_numeric(cond[c_dv], errors='coerce'))
+                # No DV: every trial in the condition counts. Text Count: the
+                # trials with a value, by the original path's rules (dv_kind,
+                # dv_present); a column of numeric strings counts its numbers.
+                if no_dv:
+                    v = pd.Series(1.0, index=cond.index)
+                elif text_count and dv_kind_of(c_dv) in ('none', 'mixed'):
+                    v = pd.Series(1.0, index=cond.index).where(ns['dv_present'](cond[c_dv]))
+                else:
+                    v = pd.to_numeric(cond[c_dv], errors='coerce')
                 keep = v.notna()
                 if excl_zero:
                     keep &= v != 0
@@ -320,12 +339,14 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
         row_res = {group_col: sub_id}
         for k, vals in keep_vals.items():
             row_res[k] = vals[i]
+        # setdefault: a participant ID or metadata column that happens to have
+        # a global count's name keeps its values (the sidebar says so).
         if settings['show_counts']:
-            row_res["trls_missing"] = pp_missing.get(sub_id, 0)
-            row_res["trls_extreme_global"] = pp_extreme.get(sub_id, 0)
+            row_res.setdefault("trls_missing", pp_missing.get(sub_id, 0))
+            row_res.setdefault("trls_extreme_global", pp_extreme.get(sub_id, 0))
         if mode == "RT" and settings['show_counts']:
-            row_res["trls_total"] = pp_total.get(sub_id, int(sizes.iloc[i]))
-            row_res["trls_valid_global"] = int(sizes.iloc[i])
+            row_res.setdefault("trls_total", pp_total.get(sub_id, int(sizes.iloc[i])))
+            row_res.setdefault("trls_valid_global", int(sizes.iloc[i]))
         for r in per_cond:
             row, c_name = r["row"], r["c_name"]
             if r["failed"]:

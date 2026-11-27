@@ -23,7 +23,7 @@ Pipeline order (top to bottom in this file):
   2. Sidebar: upload + global filters (minimum rows, loop filter).
   3. Ordered preprocessing blocks (new columns, missing-data and extreme-value
      removal) applied to the filtered frame.
-  4. Analysis tabs (Reaction Times, Error Rates) that build per-condition
+  4. Analysis tabs (Averages, Proportions, Sums, Counts) that build per-condition
      configs from the preprocessed frame.
   5. Download logic that freezes the results and settings together in a ZIP.
 
@@ -989,7 +989,12 @@ def safe_query(df, expr):
         st.warning(f"Invalid filter syntax: `{expr}` — {e}")
         raise
 
-def organize_final_columns(df, meta_cols):
+def organize_final_columns(df, meta_cols, results=()):
+    """Order: metadata, global counts, results (in calculation order), then
+    detail columns. results: the actual result column names; a result is never
+    taken for a detail column, even if its name ends like one (e.g. a
+    Proportions result on a column called score_mean_num)."""
+    results = set(results)
     cols = list(df.columns)
     present_meta = [c for c in dict.fromkeys(meta_cols) if c in cols]
     metadata = set(present_meta)
@@ -1000,8 +1005,13 @@ def organize_final_columns(df, meta_cols):
     # --- SMARTER CHECK ---
     # Only classify as a detail column if the base condition actually exists in the dataframe
     def is_count(c):
-        if '_trls_' in c: return True
-        for suff in ['_denom', '_num', '_lower', '_upper']:
+        if c in results:
+            return False
+        # Exact detail endings whose condition column exists: a DV named e.g.
+        # n_trls_done must not move its result among the detail columns.
+        for suff in ['_trls_pre_filter', '_trls_rejected_by_filter', '_trls_post_filter',
+                     '_trls_excluded_dv', '_trls_outlier', '_trls_final',
+                     '_denom', '_num', '_lower', '_upper']:
             if c.endswith(suff):
                 prefix = c[:-len(suff)]
                 if prefix in cols:
@@ -1056,7 +1066,8 @@ def formula_infinity_message(positive, negative):
     return f"Formula produced infinite values ({positive:,} positive, {negative:,} negative)."
 
 
-def generate_settings_report(settings, rt_configs, err_configs, group_method, part_col, preprocessing_blocks):
+def generate_settings_report(settings, rt_configs, err_configs, group_method, part_col, preprocessing_blocks,
+                             sum_configs=(), count_configs=()):
     """Generates a Markdown string mirroring the app structure."""
     lines = []
     lines.append(f"# Francis Analysis Log")
@@ -1187,20 +1198,26 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
                 lines.append(f"- `{cfg['Condition_Name']}`")
         lines.append("")
 
-    if rt_configs:
-        lines.append("### Reaction Time Outputs")
-        seen_blocks, block_groups = _group_by_block(rt_configs)
+    def _append_summary_section(title, configs):
+        """Averages, Sums and Counts blocks."""
+        if not configs:
+            return
+        lines.append(f"### {title} Outputs")
+        seen_blocks, block_groups = _group_by_block(configs)
         for bn in seen_blocks:
             block_cfgs = block_groups[bn]
             first = block_cfgs[0]
+            counting = first['Measure'] == "Count"
             lines.append(f"#### Block {bn}")
             # 1. Conditions
             _append_conditions(first.get('group_cols', []), block_cfgs)
             lines.append("")
-            # 2. Dependent Variable
-            lines.append("**Dependent Variable:** (None) – counts the trials in each condition"
-                         if first['Dependent_Var'] == NO_DV
-                         else f"**Dependent Variable:** `{first['Dependent_Var']}`")
+            # 2. Dependent Variable / what is counted
+            if counting:
+                lines.append("**Counted:** all trials" if first['Dependent_Var'] == NO_DV
+                             else f"**Counted:** trials with a value in `{first['Dependent_Var']}`")
+            else:
+                lines.append(f"**Dependent Variable:** `{first['Dependent_Var']}`")
             lines.append("")
             # 3. Trial Exclusion
             lines.append("**Trial Exclusion**")
@@ -1211,7 +1228,9 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
                 lines.append(f"- Exclude error trials: Yes (trials where `{corr[1]}` is 0)" if corr
                              else f"- Exclude error trials: Yes ({error_filt})")
             lines.append(f"- Trial Filter: `{filt}`" if filt else "- Trial Filter: (None)")
-            if first.get('enable_outliers'):
+            if counting:
+                pass  # the Counts tab has no outlier rejection
+            elif first.get('enable_outliers'):
                 method = first['outlier_method']
                 thresh = first['outlier_thresh']
                 scope = first['outlier_scope']
@@ -1236,13 +1255,15 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
             lines.append("")
             # 5. Min Trials
             lines.append("**Minimum Trials per Condition:** Not used for Count (no trials = 0)"
-                         if first['Measure'] == "Count"
+                         if counting
                          else f"**Minimum Trials per Condition:** {first.get('min_trials', 1)}")
             lines.append("")
             _append_output_cols(block_cfgs)
 
+    _append_summary_section("Averages", rt_configs)
+
     if err_configs:
-        lines.append("### Error Rate Outputs")
+        lines.append("### Proportions Outputs")
         seen_blocks_e, block_groups_e = _group_by_block(err_configs)
         for bn in seen_blocks_e:
             block_cfgs = block_groups_e[bn]
@@ -1279,6 +1300,9 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
             lines.append(f"- Minimum Trials per Condition (denominator): {first.get('min_trials', 1)}")
             lines.append("")
             _append_output_cols(block_cfgs)
+
+    _append_summary_section("Sums", sum_configs)
+    _append_summary_section("Counts", count_configs)
 
     return "\n".join(lines)
 
@@ -1393,9 +1417,12 @@ def dv_present(values):
 
 
 def dv_kind(values):
-    """'numeric' if every present value is a number (also for an all-empty
-    column), 'none' if none is, 'mixed' otherwise."""
-    numeric = pd.to_numeric(values[dv_present(values)], errors='coerce').notna()
+    """'empty' if no value is present, 'numeric' if every present value is a
+    number, 'none' if none is, 'mixed' otherwise."""
+    present = values[dv_present(values)]
+    if present.empty:
+        return 'empty'
+    numeric = pd.to_numeric(present, errors='coerce').notna()
     return 'numeric' if numeric.all() else 'none' if not numeric.any() else 'mixed'
 
 
@@ -1410,8 +1437,8 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
     skipped_items = []
     # DV columns are classified once on the whole data, so every participant
     # is treated alike. Notes are collected here and shown once at the end.
+    # (Columns without numeric values are flagged in the block itself.)
     dv_kinds = {}
-    no_numeric_notes = {}    # (column, measure) -> condition names
     text_outlier_notes = {}  # column -> condition names
 
     for row in blocks:
@@ -1445,16 +1472,17 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
         # --- PRE-COMPUTED COUNTS FROM PREPROCESSING PIPELINE ---
         # Missing data and extreme value filtering are done in the preprocessing
         # pipeline before this function is called. Counts are stored in session state.
+        # setdefault: an ID or metadata column with a global count's name keeps its values.
         if settings['show_counts']:
-            row_res["trls_missing"] = st.session_state.get('_pp_missing_removed', {}).get(sub_id, 0)
-            row_res["trls_extreme_global"] = st.session_state.get('_pp_extreme_removed', {}).get(sub_id, 0)
+            row_res.setdefault("trls_missing", st.session_state.get('_pp_missing_removed', {}).get(sub_id, 0))
+            row_res.setdefault("trls_extreme_global", st.session_state.get('_pp_extreme_removed', {}).get(sub_id, 0))
 
         # --- MODE SPECIFIC PROCESSING ---
         if mode == "RT":
             if settings['show_counts']:
                 # trls_total: rows per participant before preprocessing blocks ran
-                row_res["trls_total"] = st.session_state.get('_pp_total_counts', {}).get(sub_id, len(sub_df))
-                row_res["trls_valid_global"] = len(valid_df)
+                row_res.setdefault("trls_total", st.session_state.get('_pp_total_counts', {}).get(sub_id, len(sub_df)))
+                row_res.setdefault("trls_valid_global", len(valid_df))
 
         for _, row in config_df.iterrows():
             c_name = row['Condition_Name']
@@ -1494,14 +1522,10 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                     if not no_dv:
                         if c_dv not in dv_kinds:
                             dv_kinds[c_dv] = dv_kind(df[c_dv])
-                        count_text = c_meas == "Count" and dv_kinds[c_dv] != 'numeric'
+                        count_text = c_meas == "Count" and dv_kinds[c_dv] in ('none', 'mixed')
                     if count_text:
                         cond_data = cond_data[dv_present(cond_data[c_dv])]
                     elif not no_dv:
-                        if dv_kinds[c_dv] == 'none':
-                            names = no_numeric_notes.setdefault((c_dv, c_meas), [])
-                            if c_name not in names:
-                                names.append(c_name)
                         cond_data[c_dv] = pd.to_numeric(cond_data[c_dv], errors='coerce')
                         # NaN DVs (no response / non-numeric) are never valid
                         # observations, for any measure: Sum skips them anyway,
@@ -1540,8 +1564,19 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                         if o_scope.startswith("Global"):
                             base_df = valid_df.copy(deep=False)  # stlite
                             if o_base_logic.strip():
-                                try: base_df = safe_query(valid_df, o_base_logic)
-                                except Exception: pass
+                                # No fallback to all trials: bounds from trials the
+                                # filter should exclude would change the result. If the
+                                # filter can't be applied, the result is left empty.
+                                try:
+                                    base_df = safe_query(valid_df, o_base_logic)
+                                except (pd.errors.UndefinedVariableError, ValueError, SyntaxError):
+                                    raise  # safe_query has warned; caught below (empty result)
+                                except Exception as error:
+                                    st.warning(
+                                        f"⚠️ Global outlier bounds for '{c_name}' ({sub_id}) use the trial "
+                                        f"filter, which can't be applied to this participant's trials "
+                                        f"({type(error).__name__}: {error}). The result is left empty.")
+                                    raise ValueError("Global outlier base filter failed") from error
                             
                             v_base = pd.to_numeric(base_df[c_dv], errors='coerce')
                             # Mirror the condition-level exclusion so global bounds are
@@ -1650,11 +1685,6 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
         st.warning(f"⚠️ Outlier rejection skipped for {len(skipped_items)} condition(s) due to insufficient data (N < 4).")
         with st.expander("See affected conditions (Participant : Condition)"):
             st.dataframe(pd.DataFrame(skipped_items, columns=["Skipped Conditions"]), hide_index=True)
-    for (col, meas), names in no_numeric_notes.items():
-        st.warning(
-            f"⚠️ Column `{col}` has no numeric values, so its {meas.lower()} can't be "
-            f"calculated and is left empty ({', '.join(names)}). To count trials, "
-            f"choose Count as the summary measure; otherwise select a numeric column.")
     for col, names in text_outlier_notes.items():
         st.info(
             f"ℹ️ Outlier rejection was skipped for {', '.join(names)}: column `{col}` "
@@ -1705,13 +1735,10 @@ def trim_arithmetic_name(key):
     st.session_state[key] = st.session_state[key].strip()
 
 
-if 'rt_blocks' not in st.session_state: st.session_state.rt_blocks = [str(uuid.uuid4())] 
-if 'err_blocks' not in st.session_state: st.session_state.err_blocks = [str(uuid.uuid4())]
-if 'trans_blocks' not in st.session_state: st.session_state.trans_blocks = [str(uuid.uuid4())]
-
-def add_rt_block(): st.session_state.rt_blocks.append(str(uuid.uuid4()))
-def remove_rt_block(b): 
-    if b in st.session_state.rt_blocks: st.session_state.rt_blocks.remove(b)
+BLOCK_LISTS = ('rt_blocks', 'err_blocks', 'sum_blocks', 'count_blocks', 'trans_blocks')
+for _blocks in BLOCK_LISTS:
+    if _blocks not in st.session_state:
+        st.session_state[_blocks] = [str(uuid.uuid4())]
 
 def add_err_block(): st.session_state.err_blocks.append(str(uuid.uuid4()))
 def remove_err_block(b): 
@@ -1816,6 +1843,43 @@ def apply_trial_filter(frame, expression, cache):
     return cache[expression]
 
 
+# Extra columns a condition can add to the results (with "Include trial counts
+# and outlier limits"). Their names are reserved together with the condition's
+# own name, whether or not trial counts are shown, so names never depend on
+# that setting and no column can overwrite another.
+SUMMARY_DETAIL_SUFFIXES = ('_trls_pre_filter', '_trls_rejected_by_filter', '_trls_post_filter',
+                           '_trls_excluded_dv', '_lower', '_upper', '_trls_outlier', '_trls_final')
+PROPORTION_DETAIL_SUFFIXES = ('_denom', '_num')
+GLOBAL_COUNT_COLS = ("trls_total", "trls_missing", "trls_extreme_global", "trls_valid_global")
+
+
+def allocate_output_name(names, base, detail_suffixes):
+    """The first of base, base_2, base_3, … that is free together with its
+    detail columns; reserves all of them in names (shared by all tabs)."""
+    def free(candidate):
+        return candidate not in names and all(candidate + s not in names for s in detail_suffixes)
+    chosen, number = base, 2
+    while not free(chosen):
+        chosen, number = f"{base}_{number}", number + 1
+    names[chosen] = 1
+    for suffix in detail_suffixes:
+        names[chosen + suffix] = 1
+    return chosen
+
+
+def eligible_proportion_rows(frame, rt_col, cache):
+    """Rows a Proportions block applies its trial filter to, and a cache for
+    them: with "Exclude trials with no response", trials without a numeric RT
+    are removed first (as in the calculation), so a filter is judged on the
+    remaining trials only."""
+    if not rt_col or rt_col not in frame.columns:
+        return frame, cache
+    key = ('eligible rows', rt_col)
+    if key not in cache:
+        cache[key] = (frame[pd.to_numeric(frame[rt_col], errors='coerce').notna()], {})
+    return cache[key]
+
+
 def filter_matches_no_trials(frame, expression, cache):
     kept = apply_trial_filter(frame, expression, cache)
     return kept is not None and kept.empty
@@ -1908,10 +1972,10 @@ def filter_summary(frame, expression, cache, unit_col, group_cols, unit, rt_col=
     return text
 
 
-def funnel_summary(funnel, mode, unit, show_counts):
+def funnel_summary(funnel, mode, unit, show_counts, label=None):
     """Markdown per block: the trials each step removed, after a preview."""
     units = funnel["units"]
-    kind = "Reaction Time" if mode == "RT" else "Error Rate"
+    kind = label or ("Reaction Time block" if mode == "RT" else "Error Rate block")
     texts = []
     for block, fb in sorted(funnel["blocks"].items()):
         # (label, removed per unit, trials entering the step per unit, shown when 0)
@@ -1939,7 +2003,7 @@ def funnel_summary(funnel, mode, unit, show_counts):
             spread = share_range(removed, entering, unit, units) if n_removed else None
             if spread:
                 spreads.append(f"{label} {spread}")
-        text = f"**{kind} block {block}:** " + " → ".join(chain) + f" → **{int(end.sum()):,} {end_label}**."
+        text = f"**{kind} {block}:** " + " → ".join(chain) + f" → **{int(end.sum()):,} {end_label}**."
         if spreads:
             text += f"  \nRemoved per {unit}: " + "; ".join(spreads) + "."
         texts.append(text)
@@ -1961,17 +2025,22 @@ def no_trials_issue(block, expression, *, errors=False, text=True):
             "has nothing to analyse. Check the column names and values in the filter.")
 
 
-def matching_corr_col(dv_col, columns):
-    """The PsychoPy accuracy column paired with an RT column, or '' if absent.
+def paired_corr_name(dv_col):
+    """The PsychoPy accuracy column name paired with an RT column, or ''.
 
     key_resp_rt -> key_resp_corr (and key_resp.rt -> key_resp.corr), the
     reverse of derive_rt_col.
     """
     for rt_suffix, corr_suffix in (('_rt', '_corr'), ('.rt', '.corr')):
         if dv_col and dv_col.endswith(rt_suffix):
-            candidate = dv_col[:-len(rt_suffix)] + corr_suffix
-            return candidate if candidate in columns else ''
+            return dv_col[:-len(rt_suffix)] + corr_suffix
     return ''
+
+
+def matching_corr_col(dv_col, columns):
+    """The paired accuracy column if it exists in columns, else ''."""
+    candidate = paired_corr_name(dv_col)
+    return candidate if candidate in columns else ''
 
 
 def error_trial_filter(corr_col):
@@ -1992,32 +2061,59 @@ def subsection_divider():
                 'margin:0.75rem 0 0.5rem 0;">', unsafe_allow_html=True)
 
 # --- CONFIG HELPERS ---
+# The settings Francis saves for each block type. Full keys are built from
+# these (field + '_' + block ID): imported IDs can be short, so suffix matching
+# could capture unrelated state such as _pipeline_cache. Loading restores only
+# these keys too, so a settings file cannot write button or other widget state.
+CONFIG_GLOBAL_FIELDS = ('glob_part_col', 'glob_group_method', 'glob_keep_cols', 'glob_use_min_rows',
+                        'glob_min_row_count', 'glob_loops', 'glob_show_counts')
+CONFIG_BLOCK_FIELDS = {
+    'rt_blocks': (
+        'rt_grp', 'rt_inc_col', 'rt_filt', 'rt_dv', 'rt_filt_txt', 'rt_out_en',
+        'rt_out_sc', 'rt_out_mt', 'rt_out_th', 'rt_out_trim', 'rt_suf', 'rt_meas',
+        'rt_excl_zero', 'rt_ms', 'rt_min_tr', 'rt_excl_err',
+    ),
+    'err_blocks': (
+        'err_grp', 'err_inc', 'err_filt', 'err_col', 'err_num', 'err_den',
+        'err_excl_to', 'err_ex', 'err_suf', 'err_pct', 'err_min_tr',
+    ),
+    'sum_blocks': (
+        'sum_grp', 'sum_inc_col', 'sum_filt', 'sum_dv', 'sum_filt_txt', 'sum_out_en',
+        'sum_out_sc', 'sum_out_mt', 'sum_out_th', 'sum_out_trim', 'sum_suf',
+        'sum_min_tr', 'sum_excl_err',
+    ),
+    'count_blocks': ('count_grp', 'count_inc_col', 'count_dv', 'count_filt_txt', 'count_suf'),
+    'trans_blocks': (
+        'tr_type', 'tr_name', 'tr_cola', 'tr_shift_amt', 'tr_op', 'tr_b',
+        'tr_cond_rules', 'tr_cond_default', 'tr_cond_output_type', 'tr_formula',
+        'tr_miss_fm', 'tr_miss_cols', 'tr_miss_nan', 'tr_miss_zero',
+        'tr_miss_other_cb', 'tr_miss_other', 'tr_ext_fe', 'tr_ext_col',
+        'tr_ext_min', 'tr_ext_max',
+    ),
+}
+
+
+def config_keys(cfg):
+    """The keys of cfg that Francis itself saves: the global settings plus the
+    fields of the listed blocks and recode rules."""
+    keys = set(CONFIG_GLOBAL_FIELDS)
+    for structure, fields in CONFIG_BLOCK_FIELDS.items():
+        for uid in cfg.get(structure, []):
+            keys.update(f'{field}_{uid}' for field in fields)
+    for uid in cfg.get('trans_blocks', []):
+        for rule_id in cfg.get(f'tr_cond_rules_{uid}', []) or []:
+            keys.update((f'tr_cond_cond_{rule_id}', f'tr_cond_val_{rule_id}'))
+    return keys & set(cfg)
+
+
 def get_config_dict():
     """Gathers current session state for export."""
     state = st.session_state
-    cfg = {key: state[key] for key in state if key.startswith('glob_')}
+    cfg = {key: state[key] for key in CONFIG_GLOBAL_FIELDS if key in state}
 
-    # Build full keys from each block type's saved fields. Imported IDs can be
-    # short, so suffix matching can capture unrelated state such as _pipeline_cache.
-    block_fields = {
-        'rt_blocks': (
-            'rt_grp', 'rt_inc_col', 'rt_filt', 'rt_dv', 'rt_filt_txt', 'rt_out_en',
-            'rt_out_sc', 'rt_out_mt', 'rt_out_th', 'rt_out_trim', 'rt_suf', 'rt_meas',
-            'rt_excl_zero', 'rt_ms', 'rt_min_tr', 'rt_excl_err',
-        ),
-        'err_blocks': (
-            'err_grp', 'err_inc', 'err_filt', 'err_col', 'err_num', 'err_den',
-            'err_excl_to', 'err_ex', 'err_suf', 'err_pct', 'err_min_tr',
-        ),
-        'trans_blocks': (
-            'tr_type', 'tr_name', 'tr_cola', 'tr_shift_amt', 'tr_op', 'tr_b',
-            'tr_cond_rules', 'tr_cond_default', 'tr_cond_output_type', 'tr_formula',
-            'tr_miss_fm', 'tr_miss_cols', 'tr_miss_nan', 'tr_miss_zero',
-            'tr_miss_other_cb', 'tr_miss_other', 'tr_ext_fe', 'tr_ext_col',
-            'tr_ext_min', 'tr_ext_max',
-        ),
-    }
-    for structure, fields in block_fields.items():
+    for structure, fields in CONFIG_BLOCK_FIELDS.items():
+        if structure not in state:
+            continue
         cfg[structure] = state[structure]
         for uid in cfg[structure]:
             for field in fields:
@@ -2025,7 +2121,7 @@ def get_config_dict():
                 if key in state:
                     cfg[key] = state[key]
 
-    for uid in cfg['trans_blocks']:
+    for uid in cfg.get('trans_blocks', []):
         for rule_id in cfg.get(f'tr_cond_rules_{uid}', []):
             for key in (f'tr_cond_cond_{rule_id}', f'tr_cond_val_{rule_id}'):
                 if key in state:
@@ -2039,11 +2135,14 @@ def check_config_lists(cfg):
     if not isinstance(cfg, dict) or not all(isinstance(key, str) for key in cfg):
         raise ValueError("Configuration must be a JSON object. Settings were not applied.")
 
-    block_labels = {'rt_blocks': 'Reaction-time blocks', 'err_blocks': 'Error-rate blocks',
+    block_labels = {'rt_blocks': 'Averages blocks', 'err_blocks': 'Proportions blocks',
+                    'sum_blocks': 'Sums blocks', 'count_blocks': 'Counts blocks',
                     'trans_blocks': 'Preprocessing blocks'}
     column_labels = {'glob_keep_cols': 'Metadata Columns in Results', 'glob_loops': 'Main loops'}
-    list_prefixes = {'rt_grp_': 'Reaction-time grouping columns',
-                     'err_grp_': 'Error-rate grouping columns',
+    list_prefixes = {'rt_grp_': 'Averages grouping columns',
+                     'err_grp_': 'Proportions grouping columns',
+                     'sum_grp_': 'Sums grouping columns',
+                     'count_grp_': 'Counts grouping columns',
                      'tr_miss_cols_': 'Missing-data columns',
                      'tr_cond_rules_': 'Recode rule IDs'}
     seen_ids = set()
@@ -2064,6 +2163,66 @@ def check_config_lists(cfg):
                 if uid in seen_ids:
                     raise ValueError("Configuration contains repeated block or rule IDs. Settings were not applied.")
                 seen_ids.add(uid)
+
+
+# Fields an Averages block shares with a Sums block (all but the measure and the
+# Mean/Median-only options).
+_SUM_FIELDS = ('grp', 'inc_col', 'filt', 'dv', 'filt_txt', 'out_en', 'out_sc', 'out_mt',
+               'out_th', 'out_trim', 'suf', 'min_tr', 'excl_err')
+_RT_FIELDS = _SUM_FIELDS + ('meas', 'excl_zero', 'ms')
+
+
+def upgrade_config(cfg, available_cols):
+    """Move Sum and Count blocks of older settings files (before the Sums and
+    Counts tabs) from the Averages tab into their own tabs. Returns the
+    updated settings and one note per moved block; output names don't change."""
+    check_config_lists(cfg)
+    if not isinstance(cfg.get('rt_blocks'), list) or ('sum_blocks' in cfg and 'count_blocks' in cfg):
+        return cfg, []
+    cfg = dict(cfg)
+    sums, counts, notes = list(cfg.get('sum_blocks', [])), list(cfg.get('count_blocks', [])), []
+    for position, uid in enumerate(list(cfg['rt_blocks']), start=1):
+        old = {field: cfg[f'rt_{field}_{uid}'] for field in _RT_FIELDS if f'rt_{field}_{uid}' in cfg}
+        dv = old.get('dv')
+        measure = 'Count' if dv == NO_DV else old.get('meas', 'Mean')
+        if measure not in ('Sum', 'Count'):
+            continue
+        cfg['rt_blocks'] = [b for b in cfg['rt_blocks'] if b != uid]
+        for field in _RT_FIELDS:
+            cfg.pop(f'rt_{field}_{uid}', None)
+        if measure == 'Sum':
+            sums.append(uid)
+            cfg.update({f'sum_{field}_{uid}': old[field] for field in _SUM_FIELDS if field in old})
+            notes.append(f"Reaction-time block {position} (Sum) moved to the Sums tab.")
+            continue
+        counts.append(uid)
+        # Exclude error trials becomes the same condition in the trial filter,
+        # using the accuracy name paired with the RT column whether or not that
+        # column exists yet: it may be created in Preprocessing, and a missing
+        # column then stops the block instead of silently counting all trials.
+        text = old.get('filt_txt') or ''
+        corr = paired_corr_name(dv)
+        dropped = []
+        if old.get('excl_err'):
+            if corr:
+                text = combine_filters(error_trial_filter(corr), text.strip().replace('\n', ' '))
+            else:
+                dropped.append("Exclude error trials (the column isn't an RT column)")
+        if old.get('out_en'):
+            dropped.append("outlier rejection")
+        cfg.update({f'count_{field}_{uid}': old[field] for field in ('grp', 'inc_col', 'dv', 'suf')
+                    if field in old})
+        cfg[f'count_filt_txt_{uid}'] = text
+        note = f"Reaction-time block {position} (Count) moved to the Counts tab."
+        if dropped:
+            note += (f" The Counts tab has no {' or '.join(dropped)}, so it was left out; "
+                     "the counts may differ from earlier results.")
+        notes.append(note)
+    # Every tab gets at least one (empty) block, as in a new session.
+    cfg['rt_blocks'] = cfg['rt_blocks'] or [str(uuid.uuid4())]
+    cfg['sum_blocks'] = sums or [str(uuid.uuid4())]
+    cfg['count_blocks'] = counts or [str(uuid.uuid4())]
+    return cfg, notes
 
 
 def validate_and_load_config(cfg, available_cols):
@@ -2121,7 +2280,11 @@ def validate_and_load_config(cfg, available_cols):
             if is_col_selector:
                 if v not in available_set:
                     missing.add(v)
-                    keys_to_remove.append(k)
+                    # A Counts block keeps its missing column so the block
+                    # waits for it; removing it would fall back to counting
+                    # all trials. Other selectors become empty (incomplete).
+                    if not k.startswith('count_dv_'):
+                        keys_to_remove.append(k)
 
     # 3. Handle Lists (Multiselects)
     # We need to filter the lists inside the config, not remove the whole key
@@ -2170,9 +2333,9 @@ def apply_config(cfg):
     check_config_lists(cfg)
 
     # Restore Structures First
-    if 'rt_blocks' in cfg: st.session_state.rt_blocks = cfg['rt_blocks']
-    if 'err_blocks' in cfg: st.session_state.err_blocks = cfg['err_blocks']
-    if 'trans_blocks' in cfg: st.session_state.trans_blocks = cfg['trans_blocks']
+    for structure in BLOCK_LISTS:
+        if structure in cfg:
+            st.session_state[structure] = cfg[structure]
     # Older Recode configurations used Text even if the same block was later
     # switched to Number in this session.
     for uid in st.session_state.get('trans_blocks', []):
@@ -2180,25 +2343,19 @@ def apply_config(cfg):
         if cfg.get(f'tr_type_{uid}') == 'New Column — Recode Values' and output_key not in cfg:
             st.session_state.pop(output_key, None)
     
-    # Restore Values — only keys matching known prefixes to prevent arbitrary injection.
-    # Button keys are excluded: Streamlit disallows writing to button widget state.
-    _valid_prefixes = ('glob_', 'rt_', 'err_', 'tr_')
-    _button_prefixes = ('tr_up_', 'tr_dn_', 'tr_del_', 'tr_cond_add_', 'tr_cond_rm_',
-                        'rt_del_', 'err_del_')
-    for k, v in cfg.items():
-        if (k not in ['rt_blocks', 'err_blocks', 'trans_blocks']
-                and k.startswith(_valid_prefixes)
-                and not k.startswith(_button_prefixes)):
-            st.session_state[k] = v
+    # Restore values: only the settings Francis saves (see CONFIG_BLOCK_FIELDS),
+    # so a file cannot write button state or unknown widget keys.
+    for k in config_keys(cfg):
+        st.session_state[k] = cfg[k]
 
 # stlite: a dataset change is a single state transition, rather than letting
 # individual widgets drop incompatible values independently during rendering.
 def reset_analysis_settings():
     for key in list(st.session_state):
-        if (key.startswith(('glob_', 'tr_', 'rt_', 'err_', 'config_uploader', '_diag_'))
+        if (key.startswith(('glob_', 'tr_', 'rt_', 'err_', 'sum_', 'count_', 'config_uploader', '_diag_'))
                 or key == 'trans_blocks'):
             st.session_state.pop(key, None)
-    for key in ('rt_blocks', 'err_blocks', 'trans_blocks'):
+    for key in BLOCK_LISTS:
         st.session_state[key] = [str(uuid.uuid4())]
     # A new widget key also clears the browser-side configuration-file selection.
     st.session_state._config_uploader_epoch = st.session_state.get('_config_uploader_epoch', 0) + 1
@@ -2207,7 +2364,7 @@ def reset_analysis_settings():
 def settings_signature(config):
     """Compare actual choices independently of generated block/rule UUIDs."""
     identifiers = {}
-    structures = ('rt_blocks', 'err_blocks', 'trans_blocks')
+    structures = BLOCK_LISTS
     for structure in structures:
         for index, uid in enumerate(config.get(structure, [])):
             identifiers[uid] = f'{structure}:{index}'
@@ -2745,8 +2902,16 @@ def _inject_sticky_tabs():
         w._fgScrollEl.removeEventListener('scroll', w._fgScrollSaver);
     if (w._fgMouseSaver)
         d.body.removeEventListener('pointerdown', w._fgMouseSaver, true);  // stlite: was mousedown
+    if (w._fgKeySaver)
+        d.body.removeEventListener('keydown', w._fgKeySaver, true);
+    if (w._fgKeyNavTimer) w.clearTimeout(w._fgKeyNavTimer);
+    w._fgKeyNav = false;
     if (w._fgResizeObserver)
         w._fgResizeObserver.disconnect();
+    if (w._fgThemeObserver)
+        w._fgThemeObserver.disconnect();
+    if (w._fgSchemeQuery && w._fgSchemeListener)
+        w._fgSchemeQuery.removeEventListener('change', w._fgSchemeListener);
     if (w._fgTabTrackInterval)
         clearInterval(w._fgTabTrackInterval);
     // Do NOT disconnect _fgTabResetObserver here — keeping it alive across
@@ -2776,6 +2941,19 @@ def _inject_sticky_tabs():
     // w._fgTabResetHandler so each reload can update the closure (myGen,
     // applyRestore, etc.) without recreating the observer.
     w._fgTabResetHandler = function() {{
+        // A tab change right after a navigation key in the tab bar is the
+        // user's own choice (left/right arrows, Home/End, Enter, Space): accept it and
+        // restore that tab's scroll position, instead of switching back.
+        if (w._fgKeyNav) {{
+            var navKey = activeTabKey();
+            if (navKey && navKey !== w._fgCurrentTab) {{
+                w._fgCurrentTab = navKey;
+                w._fgPendingKey = navKey;
+                w._fgRestoreGen += 1;
+                applyRestore((w._fgScrollMem[navKey] != null) ? w._fgScrollMem[navKey] : 0, w._fgRestoreGen);
+            }}
+            return;
+        }}
         if (w._fgSkipMouseSave || !w._fgCurrentTab || w._fgRestoring) return;
         var currentKey = activeTabKey();
         if (!currentKey || currentKey === w._fgCurrentTab) return;
@@ -2912,6 +3090,52 @@ def _inject_sticky_tabs():
             setTimeout(function() {{ applyRestore(target, gen); }}, 100);
         }}
         w._fgMouseSaver = mouseSave;
+
+        // Keyboard navigation in the tab bar. React Aria switches tabs on
+        // arrow keys, Home/End, Enter and Space; without this, the tab-reset
+        // observer took those changes for a Streamlit reset and undid them.
+        var NAV_KEYS = ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' '];
+        function keySave(e) {{
+            if (NAV_KEYS.indexOf(e.key) < 0) return;
+            var currentBar = d.querySelector(SEL_BAR);
+            if (!currentBar || !currentBar.contains(e.target)) return;
+            var k = activeTabKey();
+            if (k) w._fgScrollMem[k] = scrollEl.scrollTop;
+            w._fgKeyNav = true;
+            // Record the destination now: a rerun can start before the tab
+            // change is visible (e.g. End, then a click on Run Analysis). React
+            // Aria's tab keys are predictable: arrows move by one and wrap,
+            // Home/End go to the ends, Enter/Space keep the focused tab.
+            var tabs = Array.prototype.slice.call(currentBar.querySelectorAll(SEL_TAB));
+            var from = tabs.indexOf(e.target.closest(SEL_TAB));
+            if (from >= 0) {{
+                var n = tabs.length, to = from;
+                if (e.key === 'ArrowRight') to = (from + 1) % n;
+                else if (e.key === 'ArrowLeft') to = (from - 1 + n) % n;
+                else if (e.key === 'Home') to = 0;
+                else if (e.key === 'End') to = n - 1;
+                var destKey = 'fsc_' + tabs[to].textContent.trim().slice(0, 40);
+                w._fgCurrentTab = destKey;
+                w._fgPendingKey = destKey;
+            }}
+            // Timers run in the main page (w): this script's frame is replaced
+            // on every Streamlit rerun, which would cancel its own timers and
+            // leave the flag set.
+            w.clearTimeout(w._fgKeyNavTimer);
+            w._fgKeyNavTimer = w.setTimeout(function() {{
+                // Record the tab the key selected as the user's choice, so a
+                // later rerun restores it (not the last tab clicked).
+                var t = d.querySelector(SEL_ACTIVE);
+                if (t) {{
+                    var key = 'fsc_' + t.textContent.trim().slice(0, 40);
+                    w._fgCurrentTab = key;
+                    w._fgPendingKey = key;
+                }}
+                w._fgKeyNav = false;
+            }}, 400);
+        }}
+        w._fgKeySaver = keySave;
+        d.body.addEventListener('keydown', keySave, true);
         // stlite: pointerdown, not mousedown. React Aria tabs (Streamlit 1.62)
         // switch on pointerdown, which comes before mousedown. With mousedown,
         // the tab-reset observer saw the user's own switch first, took it for
@@ -2921,8 +3145,16 @@ def _inject_sticky_tabs():
         // precedes BaseWeb's click handling, so this works on 1.50 too.
         d.body.addEventListener('pointerdown', mouseSave, true);
 
-        var bg = w.getComputedStyle(d.documentElement)
-                    .getPropertyValue('--background-color').trim() || '#ffffff';
+        // The page colours of the active theme (light or dark), read on every
+        // update: the theme can change without a reload (system setting or
+        // Streamlit's Settings menu). Streamlit 1.62 has no --background-color
+        // variable, which made the bar white in dark mode.
+        function pageColours() {{
+            var app = d.querySelector('[data-testid="stApp"]');
+            var cs = app && w.getComputedStyle(app);
+            return {{ bg: (cs && cs.backgroundColor) || '#ffffff', fg: (cs && cs.color) || '#31333f' }};
+        }}
+        var bg = pageColours().bg;
 
         // Ghost preserves layout space while bar is position:fixed.
         // Insert it first so we can measure the bar's natural document position.
@@ -2950,6 +3182,15 @@ def _inject_sticky_tabs():
             // Always re-query the live bar — React may have replaced the element
             var liveBar = d.querySelector(SEL_BAR);
             if (!liveBar) return;
+            var colours = pageColours();
+            bg = colours.bg;
+            shield.style.background = bg;
+            // The guide's "↑ Contents" button follows the theme the same way.
+            var back = d.querySelector('a.guide-back');
+            if (back) {{
+                back.style.setProperty('background-color', bg, 'important');
+                back.style.setProperty('color', colours.fg, 'important');
+            }}
             // Re-insert ghost if React detached it
             if (!ghost.isConnected) {{
                 liveBar.parentNode.insertBefore(ghost, liveBar);
@@ -2963,7 +3204,9 @@ def _inject_sticky_tabs():
                 liveBar.style.width           = ghost.offsetWidth + 'px';
                 liveBar.style.zIndex          = '9999';
                 liveBar.style.backgroundColor = bg;
-                liveBar.style.boxShadow       = '0 2px 4px -2px rgba(0,0,0,.12)';
+                // Shadow only while content scrolls under the bar; at the top
+                // the active folder tab joins the content without a line.
+                liveBar.style.boxShadow       = scrollEl.scrollTop > 0 ? '0 2px 4px -2px rgba(0,0,0,.12)' : 'none';
                 shield.style.left             = gRect.left + 'px';
                 shield.style.width            = ghost.offsetWidth + 'px';
                 shield.style.height           = HEADER + 'px';
@@ -2981,6 +3224,20 @@ def _inject_sticky_tabs():
         var ro = new w.ResizeObserver(function() {{ onScroll(); }});
         ro.observe(scrollEl);
         w._fgResizeObserver = ro;
+
+        // Theme changes: Streamlit restyles stApp (new class) when the theme
+        // changes; the system setting also fires a media-query event.
+        var themeApp = d.querySelector('[data-testid="stApp"]');
+        if (themeApp) {{
+            var themeObserver = new w.MutationObserver(function() {{ onScroll(); }});
+            themeObserver.observe(themeApp, {{ attributes: true, attributeFilter: ['class', 'style'] }});
+            w._fgThemeObserver = themeObserver;
+        }}
+        var schemeQuery = w.matchMedia('(prefers-color-scheme: dark)');
+        var onScheme = function() {{ setTimeout(onScroll, 100); }};
+        schemeQuery.addEventListener('change', onScheme);
+        w._fgSchemeQuery = schemeQuery;
+        w._fgSchemeListener = onScheme;
 
         onScroll();
     }}
@@ -3021,21 +3278,32 @@ def _render_guide():
         for heading, slug in toc_entries
     )
     toc_html = (
-        f'<div style="max-width:740px;font-size:0.9em;line-height:2;'
+        f'<div id="guide-contents" style="max-width:740px;font-size:0.9em;line-height:2;'
         f'border-bottom:1px solid rgba(49,51,63,0.15);padding-bottom:0.75em;margin-bottom:1.5em;">'
         f'<strong>Contents:</strong> &nbsp;{links}</div>'
     )
+    # Always-visible way back to the contents. It sits inside the guide tab, so
+    # it is hidden whenever another tab is shown.
+    back_html = (
+        '<a href="#guide-contents" class="guide-back" style="position:fixed;right:28px;bottom:24px;'
+        'z-index:1000;padding:6px 14px;border-radius:18px;border:1px solid rgba(128,128,128,.35);'
+        'box-shadow:0 2px 6px rgba(0,0,0,.12);font-size:14px;text-decoration:none;">↑ Contents</a>'
+    )
 
     # Cap line width for comfortable reading.
-    # scroll-margin-top offsets anchor targets below the Streamlit header bar.
+    # scroll-margin-top keeps jump targets below Streamlit's header (48 px) and
+    # the pinned tab bar (about 51 px), with some space to spare.
     content_html = (
-        '<style>a[id] { scroll-margin-top: 4rem; }</style>'
+        '<style>a[id], #guide-contents { scroll-margin-top: 7.5rem; }'
+        '.guide-back { background:#ffffff; color:#31333f !important; }'
+        '@media (prefers-color-scheme: dark) { .guide-back { background:#262730; color:#fafafa !important; } }'
+        '</style>'
         '<div style="max-width:740px;">'
         + '\n'.join(processed_lines)
         + '</div>'
     )
 
-    st.markdown(toc_html + content_html, unsafe_allow_html=True)
+    st.markdown(toc_html + content_html + back_html, unsafe_allow_html=True)
 
 # --- GLOBAL VARIABLES INIT ---
 # stlite: session_state owns live datasets; script-local aliases are disposable.
@@ -3061,7 +3329,7 @@ runtime_versions = report_runtime_versions()
 
 with st.sidebar:
     st.markdown('<h1 style="color:#FF4B4B;font-size:4.2rem;margin-bottom:0;line-height:1.1;">Francis</h1>', unsafe_allow_html=True)
-    st.markdown('<p style="font-size:1.2rem;margin-top:0.1rem;color:#444;">Advanced Data Preprocessing and Collation</p>', unsafe_allow_html=True)
+    st.markdown('<p style="font-size:1.2rem;margin-top:0.1rem;opacity:0.8;">Advanced Data Preprocessing and Collation</p>', unsafe_allow_html=True)
     if build := runtime_versions.get('Francis'):
         st.caption(f"Build {build}")
     st.divider()
@@ -3194,11 +3462,17 @@ with st.sidebar:
                 if uploaded_config:
                     _cfg_applied = st.session_state.get('_applied_config_file_id') == uploaded_config.file_id
                     try:
-                        data = json.load(uploaded_config)
+                        data, moved = upgrade_config(json.load(uploaded_config), raw_cols)
                         clean_data, missing = validate_and_load_config(data, raw_cols)
-                        
+                        if moved:
+                            st.info("ℹ️ These settings are from an older version of Francis:\n\n"
+                                    + "\n".join(f"- {note}" for note in moved))
+
                         if missing:
-                            st.warning(f"⚠️ **Partial match:** The following columns in the config are missing from your data and were skipped:\n\n{', '.join(missing)}")
+                            st.warning(f"⚠️ **Partial match:** These columns used by the settings are missing from your data:\n\n{', '.join(missing)}\n\n"
+                                       "They are removed from the selections that use them. Check grouping columns in "
+                                       "particular: a block may then be calculated over fewer conditions. Only a Counts "
+                                       "block's \"Count only trials with a value in\" column is kept; that block waits for it.")
                         elif not _cfg_applied:
                             st.caption("✓ Settings validated — click Apply Settings to load them.")
 
@@ -3209,7 +3483,9 @@ with st.sidebar:
                             st.session_state._applied_config_file_id = uploaded_config.file_id
                             st.rerun()
                         if _cfg_applied:
-                            st.success("Available settings applied successfully. Missing columns were skipped."
+                            st.success("Available settings applied. Missing columns were removed from the selections that use them "
+                                       "(check grouping columns); a Counts block missing its \"Count only trials with a value in\" "
+                                       "column waits for it."
                                        if missing else "Settings applied successfully.")
                             
                     except Exception as e:
@@ -3333,6 +3609,14 @@ with st.sidebar:
                 key=sc_key,
                 help="If checked, adds columns including Pre-Filter, Rejected by Filter, Outliers, and the calculated Upper/Lower outlier bounds."
             )
+            # A data column with a global count's name keeps its values, so
+            # that count column is left out of the results.
+            _count_clash = [c for c in GLOBAL_COUNT_COLS
+                            if c in (actual_group_col, part_col_select, *keep_cols)]
+            if show_counts and _count_clash:
+                st.warning(f"Your data has a column named {', '.join(f'`{c}`' for c in _count_clash)}, "
+                           "the same as a trial-count column Francis adds. Your column is kept and "
+                           "that trial-count column is left out of the results.")
             # Store settings for report
             glob_settings = {
                 'use_min_rows': use_min_rows, 'min_row_count': min_row_count, 'loop_cols': selected_loop_names, 'keep_cols': keep_cols,
@@ -3370,15 +3654,49 @@ st.markdown("""
     /* stlite: [role=...] added for Streamlit 1.62's React Aria tabs. */
     /* stlite: enlarged labels need their own line box and vertical space;
        React Aria clips vertical overflow in its horizontally scrolling list. */
+    /* Folder tabs. The baseline is the bar's background image, so the active
+       tab (filled with the page colour) paints over it and opens into the
+       content; a bottom border would be clipped, since the list scrolls
+       sideways. Greys are translucent so they suit light and dark themes. The
+       pinned bar's script sets the exact page colour; these are fallbacks. */
     [data-testid="stTabs"] [role="tablist"], div[data-baseweb="tab-list"] {
         padding-top: 0.2rem;
         min-height: 3.2rem;
+        gap: 4px !important;
+        align-items: flex-end;
+        background-color: #ffffff;
+        background-image: linear-gradient(rgba(128,128,128,.35), rgba(128,128,128,.35));
+        background-size: 100% 1px;
+        background-position: left bottom;
+        background-repeat: no-repeat;
     }
+    @media (prefers-color-scheme: dark) {
+        [data-testid="stTabs"] [role="tablist"], div[data-baseweb="tab-list"] {
+            background-color: rgb(14, 17, 23);
+        }
+    }
+    /* Tab heights keep the active tab's top edge below Streamlit's header,
+       which overlaps the top of the pinned bar (header ends at 60 px, bar
+       starts at 48 px). Taller tabs would hide part of the red line. */
     [data-testid="stTabs"] [role="tab"], [data-baseweb="tab"] {
         height: auto;
-        min-height: 3rem;
-        padding-top: 0.3rem;
-        padding-bottom: 0.3rem;
+        min-height: 2.2rem;
+        padding: 0 10px !important;
+        background-color: rgba(128,128,128,.12);
+        border: 1px solid rgba(128,128,128,.35);
+        border-radius: 8px 8px 0 0;
+    }
+    [data-testid="stTabs"] [role="tab"]:hover, [data-baseweb="tab"]:hover {
+        background-color: rgba(128,128,128,.2);
+    }
+    [data-testid="stTabs"] [role="tab"][aria-selected="true"], [data-baseweb="tab"][aria-selected="true"] {
+        min-height: 2.35rem;
+        background-color: inherit;
+        border-top: 3px solid rgb(255, 75, 75);
+        border-bottom-color: transparent;
+    }
+    [data-testid="stTabs"] .react-aria-SelectionIndicator, div[data-baseweb="tab-highlight"] {
+        display: none !important;
     }
     div[data-baseweb="tab-list"] p, div[role="tablist"] p {
         font-size: 1.2rem;
@@ -3405,8 +3723,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # stlite: create navigation once, independently of data or privacy gates.
-tab_about, tab_guide, tab_trans, tab_rt, tab_err = st.tabs(
-    ["ℹ️ About", "📖 User Guide", "⚙️ Data Preprocessing", "⏱️ Reaction Times", "❌ Error Rates"])
+# Plain words, no icons: seven labels fit the tab bar from ~1,175 px wide windows
+# with the sidebar open (with icons they needed ~1,335 px).
+TAB_LABELS = ["About", "User Guide", "Preprocessing", "Averages", "Proportions", "Sums", "Counts"]
+tab_about, tab_guide, tab_trans, tab_rt, tab_err, tab_sum, tab_count = st.tabs(TAB_LABELS)
 _inject_sticky_tabs()
 with tab_about:
     _render_about(runtime_versions.get('Francis'))
@@ -3414,9 +3734,8 @@ with tab_guide:
     _render_guide()
 
 if df_raw is None:
-    for _panel, _title in ((tab_trans, "Data Preprocessing"),
-                           (tab_rt, "Reaction Time Analysis"),
-                           (tab_err, "Error Rate Analysis")):
+    for _panel, _title in ((tab_trans, "Preprocessing"), (tab_rt, "Averages"),
+                           (tab_err, "Proportions"), (tab_sum, "Sums"), (tab_count, "Counts")):
         with _panel:
             st.subheader(_title)
             st.info("Choose Reset settings or Keep settings in the sidebar to load the new dataset."
@@ -3471,7 +3790,7 @@ if slot_nan_ids is not None and actual_group_col in df_main_process.columns:
             f"excluded from all analyses (rows are grouped by this column)."
         )
 
-# Defined before the tabs because both analysis tabs (RT and Error) consume it.
+# Defined before the tabs because the analysis tabs consume it.
 cols_to_export = []
 if part_col_select != "(None)": cols_to_export.append(part_col_select)
 cols_to_export.extend(keep_cols)
@@ -3487,7 +3806,7 @@ cols_to_export = list(dict.fromkeys(cols_to_export))
 
 # --- TAB 2: DATA PREPROCESSING ---
 with tab_trans:
-    st.subheader("Data Preprocessing")
+    st.subheader("Preprocessing")
     st.markdown(
         "Preprocessing blocks run in the order shown, after Global Filters (sidebar). "
         "Use **New Column** blocks to derive new variables, **Missing Data Removal** to drop "
@@ -3915,361 +4234,431 @@ with tab_trans:
         st.caption(f"Prepared at {_pp_snap['display_time']}")
 
 # --- TAB 2: RT ANALYSIS ---
-with tab_rt:
-    st.subheader("Reaction Time Analysis")
-    rt_preview_configs = []
-    rt_name_tracker = {}
-    rt_issues = []
+# --- SUMMARY-MEASURE TABS ---
+# One block layout for every tab that summarises a column per condition. A
+# spec says which parts a tab shows. Widget keys start with the tab's prefix,
+# so the original tab keeps its original keys (rt_…) and saved settings.
+AVERAGES_SPEC = {
+    'prefix': 'rt', 'blocks': 'rt_blocks', 'title': "Averages",
+    'intro': "Mean or median of a column per condition, e.g. mean RT.",
+    'block_label': "Averages block", 'busy': "Preparing averages preview…",
+    'measures': ["Mean", "Median"], 'counts': False,
+}
+SUMS_SPEC = {
+    'prefix': 'sum', 'blocks': 'sum_blocks', 'title': "Sums",
+    'intro': "Sum of a column per condition, e.g. points or questionnaire scores.",
+    'block_label': "Sums block", 'busy': "Preparing sums preview…",
+    'measures': ["Sum"], 'counts': False,
+}
+COUNTS_SPEC = {
+    'prefix': 'count', 'blocks': 'count_blocks', 'title': "Counts",
+    'intro': "Number of trials per condition, e.g. how often each response option was chosen.",
+    'block_label': "Counts block", 'busy': "Preparing counts preview…",
+    'measures': ["Count"], 'counts': True,
+}
+SUMMARY_SPECS = (AVERAGES_SPEC, SUMS_SPEC, COUNTS_SPEC)
 
-    for idx, block_id in enumerate(st.session_state.rt_blocks):
-        with st.expander(f"Analysis Block {idx + 1}", expanded=True):
 
-            # === Define Conditions ===
-            st.markdown('##### Define Conditions')
-            grp_key = f"rt_grp_{block_id}"
-            group_cols = st.multiselect(
-                "Select columns to split the summary measure into separate conditions",
-                retain_column_options(grp_key, ["(None)"] + all_cols, multiple=True),
-                key=grp_key,
-                help="Select '(None)' to compute a single summary across all data, without splitting by condition."
-            )
-            include_col_names = st.checkbox(
-                "Include column names in output",
-                key=f"rt_inc_col_{block_id}",
-                help="Useful when condition values are numbers. E.g., 'accuracy0' instead of just '0'."
-            )
+def add_summary_block(blocks_key):
+    st.session_state[blocks_key].append(str(uuid.uuid4()))
 
+
+def remove_summary_block(blocks_key, block_id):
+    if block_id in st.session_state[blocks_key]:
+        st.session_state[blocks_key].remove(block_id)
+
+
+def summary_block(spec, idx, block_id, name_tracker, configs, issues):
+    """Draw one analysis block; append its conditions to configs and any
+    problems to issues (both lists belong to the tab)."""
+    p = spec['prefix']
+    blocks_key = spec['blocks']
+    with st.expander(f"Analysis Block {idx + 1}", expanded=True):
+
+        # === Define Conditions ===
+        st.markdown('##### Define Conditions')
+        grp_key = f"{p}_grp_{block_id}"
+        group_cols = st.multiselect(
+            "Select columns to split the summary measure into separate conditions",
+            retain_column_options(grp_key, ["(None)"] + all_cols, multiple=True),
+            key=grp_key,
+            help="Select '(None)' to compute a single summary across all data, without splitting by condition."
+        )
+        include_col_names = st.checkbox(
+            "Include column names in output",
+            key=f"{p}_inc_col_{block_id}",
+            help="Useful when condition values are numbers. E.g., 'accuracy0' instead of just '0'."
+        )
+
+        dv_key = f"{p}_dv_{block_id}"
+        counts = spec['counts']
+        if counts:
+            # === Trials to Count ===
+            st.markdown('---')
+            st.markdown('##### Trials to Count')
+            dv_col = st.selectbox(
+                "Count only trials with a value in",
+                retain_column_options(dv_key, [NO_DV, *all_cols]), key=dv_key,
+                format_func=lambda c: "(None) – count all trials" if c == NO_DV else c,
+                help="Leave at (None) to count every trial. Choose a column to count only the "
+                     "trials with a value in it — e.g. an RT column, to count trials with a response.")
+            st.caption("To count how often each value of a column occurs (e.g. each response "
+                       "option), select that column under Define Conditions.")
+        else:
             # === Select Dependent Variable ===
             st.markdown('---')
             st.markdown('##### Select Dependent Variable')
-            _rt_filt_key = f"rt_filt_{block_id}"
-            if _rt_filt_key not in st.session_state:
-                st.session_state[_rt_filt_key] = (len(rt_candidates) > 0)
+            filt_key = f"{p}_filt_{block_id}"
+            if filt_key not in st.session_state:
+                st.session_state[filt_key] = (len(rt_candidates) > 0)
             filter_dv = st.checkbox(
                 "Show only RT columns (`.rt` / `_rt`)",
-                key=_rt_filt_key,
+                key=filt_key,
                 disabled=not rt_candidates
             )
             dv_opts = rt_candidates if (filter_dv and rt_candidates) else all_cols
-            dv_key = f"rt_dv_{block_id}"
+            if st.session_state.get(dv_key) == NO_DV:
+                st.session_state.pop(dv_key)  # only the Counts tab counts without a column
             dv_col = st.selectbox("Select column with the dependent variable",
-                                  retain_column_options(dv_key, [NO_DV, *dv_opts]), key=dv_key,
-                                  index=None, placeholder="Choose option",
-                                  help="Select '(None)' to count the trials in each condition. "
-                                       "To count how often each value of a column occurs (e.g. "
-                                       "each response option), select that column under Define "
-                                       "Conditions.")
-            no_dv = dv_col == NO_DV
-            if no_dv:
-                st.caption("Counts the trials in each condition. The summary measure is Count.")
+                                  retain_column_options(dv_key, dv_opts), key=dv_key,
+                                  index=None, placeholder="Choose option")
+            if dv_col and not preprocessing_issues and dv_col in df_main_process.columns:
+                if dv_col not in dv_kind_cache:
+                    dv_kind_cache[dv_col] = dv_kind(df_main_process[dv_col])
+                kind = dv_kind_cache[dv_col]
+                if kind in ('none', 'empty'):
+                    what = "has no numeric values" if kind == 'none' else "is empty"
+                    st.warning(f"Column `{dv_col}` {what}, so the "
+                               f"{' or '.join(m.lower() for m in spec['measures'])} will be empty. "
+                               "To count trials or responses, use the Counts tab.")
+        no_dv = dv_col == NO_DV
 
-            # === Exclude Trials from Analysis ===
-            st.markdown('---')
-            st.markdown('##### Exclude Trials from Analysis')
-            st.markdown(
-                '<p style="font-size:0.875rem;color:#333;max-width:680px;margin:0 0 0.4rem 0;">'
-                'Use “Exclude error trials”, the trial filter and outlier rejection to remove specific '
-                'trials from the analysis. Error trials and the trial filter are always removed before '
-                'outlier rejection runs. '
-                'Use “Condition Name Suffix” to add a short label to the output column names '
-                '(e.g. <code>_no_error_trials</code>).</p>',
-                unsafe_allow_html=True
-            )
-            subsection_divider()
-            st.markdown('###### Trial Filter')
-            rt_corr_col = matching_corr_col(dv_col, all_cols)
-            _rt_err_key = f"rt_excl_err_{block_id}"
-            if _rt_err_key not in st.session_state:
-                st.session_state[_rt_err_key] = False
+        # === Exclude Trials from Analysis ===
+        st.markdown('---')
+        st.markdown('##### Exclude Trials from Analysis')
+        st.markdown(
+            '<p style="font-size:0.875rem;opacity:0.85;max-width:680px;margin:0 0 0.4rem 0;">'
+            + ('Use the trial filter to count only specific trials, e.g. '
+               '<code>key_resp_corr == 1</code> for correct trials. '
+               if counts else
+               'Use “Exclude error trials”, the trial filter and outlier rejection to remove specific '
+               'trials from the analysis. Error trials and the trial filter are always removed before '
+               'outlier rejection runs. ')
+            + 'Use “Condition Name Suffix” to add a short label to the output column names '
+            '(e.g. <code>_no_error_trials</code>).</p>',
+            unsafe_allow_html=True
+        )
+        subsection_divider()
+        st.markdown('###### Trial Filter')
+        corr_col, exclude_errors, error_filt = '', False, ''
+        if not counts:
+            corr_col = matching_corr_col(dv_col, all_cols)
+            err_key = f"{p}_excl_err_{block_id}"
+            if err_key not in st.session_state:
+                st.session_state[err_key] = False
             exclude_errors = st.checkbox(
-                "Exclude error trials", key=_rt_err_key,
+                "Exclude error trials", key=err_key,
                 # A ticked box stays editable (e.g. from a loaded configuration)
                 # so it can be unticked when no accuracy column matches.
-                disabled=not rt_corr_col and not st.session_state[_rt_err_key],
+                disabled=not corr_col and not st.session_state[err_key],
                 help="Removes trials whose accuracy value is 0, using the PsychoPy accuracy column that "
                      "matches the dependent variable (e.g. `key_resp_corr` for `key_resp_rt`). "
                      "Equivalent to adding `key_resp_corr != 0` to the trial filter."
             )
-            if rt_corr_col:
-                st.caption(f"Removes trials where `{rt_corr_col}` is 0.")
+            if corr_col:
+                st.caption(f"Removes trials where `{corr_col}` is 0.")
             elif not exclude_errors:
-                st.caption("Available when the dependent variable ends in `_rt` and a matching `_corr` "
-                           "column exists (e.g. `key_resp_rt` and `key_resp_corr`).")
-            error_filt = error_trial_filter(rt_corr_col) if exclude_errors and rt_corr_col else ''
-            extra_filt = st.text_area(
-                "Use Pandas query syntax to filter trials",
-                key=f"rt_filt_txt_{block_id}",
-                placeholder="(Optional)",
-                height=80,
-                help="Apply a pandas query filter before calculating the summary measure. Examples: `key_resp_corr == 1` or `trials_thisN >= 4`."
-            )
-            extra_filt = extra_filt.strip().replace('\n', ' ')
-            # What the analysis applies: identical to typing the error filter into the box.
-            block_filt = combine_filters(error_filt, extra_filt)
-            if (block_filt and not preprocessing_issues and group_cols
-                    and all(c in df_main_process.columns for c in group_cols if c != "(None)")):
-                _summary = filter_summary(df_main_process, extra_filt, _trial_filter_cache,
-                                          actual_group_col, group_cols, summary_unit,
-                                          error_expr=error_filt)
-                if _summary:
-                    st.caption(_summary)
+                st.caption("PsychoPy shortcut: available when the dependent variable ends in `_rt` and a "
+                           "matching `_corr` column exists (e.g. `key_resp_rt` and `key_resp_corr`). For "
+                           "other data, use the trial filter below, e.g. `accuracy == 1`.")
+            error_filt = error_trial_filter(corr_col) if exclude_errors and corr_col else ''
+        extra_filt = st.text_area(
+            "Use Pandas query syntax to filter trials",
+            key=f"{p}_filt_txt_{block_id}",
+            placeholder="(Optional)",
+            height=80,
+            help="Apply a pandas query filter before calculating the summary measure. Examples: `key_resp_corr == 1` or `trials_thisN >= 4`."
+        )
+        extra_filt = extra_filt.strip().replace('\n', ' ')
+        # What the analysis applies: identical to typing the error filter into the box.
+        block_filt = combine_filters(error_filt, extra_filt)
+        if (block_filt and not preprocessing_issues and group_cols
+                and all(c in df_main_process.columns for c in group_cols if c != "(None)")):
+            _summary = filter_summary(df_main_process, extra_filt, _trial_filter_cache,
+                                      actual_group_col, group_cols, summary_unit,
+                                      error_expr=error_filt)
+            if _summary:
+                st.caption(_summary)
+        do_outlier = False
+        outlier_scope, outlier_method, outlier_thresh = "Per Condition", "Standard Deviation (SD)", 2.5
+        if not counts:
             subsection_divider()
             st.markdown('###### Outlier Rejection')
-            _rt_out_key = f"rt_out_en_{block_id}"
-            if _rt_out_key not in st.session_state:
-                st.session_state[_rt_out_key] = False
-            do_outlier = st.checkbox("Enable outlier rejection", key=_rt_out_key,
-                                     disabled=no_dv) and not no_dv
-            if no_dv:
-                st.caption("Needs a dependent variable.")
-            outlier_scope, outlier_method, outlier_thresh = "Per Condition", "Standard Deviation (SD)", 2.5
+            out_key = f"{p}_out_en_{block_id}"
+            if out_key not in st.session_state:
+                st.session_state[out_key] = False
+            do_outlier = st.checkbox("Enable outlier rejection", key=out_key)
 
-            if do_outlier:
-                with st.container(border=True):
-                    osc_key = f"rt_out_sc_{block_id}"
-                    outlier_scope = st.radio(
-                        "Scope", ["Per Condition", "Global (Participant Level)"], key=osc_key,
-                        help="Per Condition: outliers are identified within each condition separately.\nGlobal: outliers are identified across all of the participant's valid trials for this dependent variable."
-                    )
-                    om_key = f"rt_out_mt_{block_id}"
-                    outlier_method = st.selectbox("Method", ["Standard Deviation (SD)", "Median Absolute Deviation (MAD)", "Double MAD", "Percentage Trimming"], key=om_key)
-                    # The deviation-multiplier methods (SD/MAD/Double MAD) share
-                    # one key — same unit, same bounds. Percentage Trimming uses
-                    # its own key: its threshold is a percent (1–49.9), and
-                    # sharing the key crashed when a stored multiplier violated
-                    # the percent bounds (e.g. SD 0.5 → switch to Trimming,
-                    # min 1.0). Separate keys also mean each unit family keeps
-                    # its own setting across method switches.
-                    ot_key = f"rt_out_th_{block_id}"
-                    if ot_key not in st.session_state:
-                        st.session_state[ot_key] = 2.5
-                    if outlier_method == "Standard Deviation (SD)":
-                        outlier_thresh = st.number_input("Threshold (SDs)", min_value=0.1, step=0.5, key=ot_key)
-                    elif outlier_method in ["Median Absolute Deviation (MAD)", "Double MAD"]:
-                        outlier_thresh = st.number_input("Threshold (MADs)", min_value=0.1, step=0.5, key=ot_key)
-                    elif outlier_method == "Percentage Trimming":
-                        trim_key = f"rt_out_trim_{block_id}"
-                        if trim_key not in st.session_state:
-                            st.session_state[trim_key] = 20.0
-                        outlier_thresh = st.number_input("Percent to Trim (each end)", min_value=1.0, max_value=49.9, step=0.5, key=trim_key)
-                    if outlier_scope.startswith("Global"):
-                        if extra_filt and error_filt:
-                            st.info(f"ℹ️ Global bounds will be calculated from correct trials matching the Trial Filter (`{extra_filt}`), not from all of the participant's valid trials.")
-                        elif extra_filt:
-                            st.info(f"ℹ️ Global bounds will be calculated from trials matching the Trial Filter (`{extra_filt}`), not from all of the participant's valid trials.")
-                        elif error_filt:
-                            st.info("ℹ️ Global bounds will be calculated from the participant's correct trials, not from all of their valid trials.")
-                        else:
-                            st.info("ℹ️ Global bounds will be calculated from all of the participant's valid trials for this dependent variable.")
+        if do_outlier:
+            with st.container(border=True):
+                osc_key = f"{p}_out_sc_{block_id}"
+                outlier_scope = st.radio(
+                    "Scope", ["Per Condition", "Global (Participant Level)"], key=osc_key,
+                    help="Per Condition: outliers are identified within each condition separately.\nGlobal: outliers are identified across all of the participant's valid trials for this dependent variable."
+                )
+                om_key = f"{p}_out_mt_{block_id}"
+                outlier_method = st.selectbox("Method", ["Standard Deviation (SD)", "Median Absolute Deviation (MAD)", "Double MAD", "Percentage Trimming"], key=om_key)
+                # The deviation-multiplier methods (SD/MAD/Double MAD) share
+                # one key — same unit, same bounds. Percentage Trimming uses
+                # its own key: its threshold is a percent (1–49.9), and
+                # sharing the key crashed when a stored multiplier violated
+                # the percent bounds (e.g. SD 0.5 → switch to Trimming,
+                # min 1.0). Separate keys also mean each unit family keeps
+                # its own setting across method switches.
+                ot_key = f"{p}_out_th_{block_id}"
+                if ot_key not in st.session_state:
+                    st.session_state[ot_key] = 2.5
+                if outlier_method == "Standard Deviation (SD)":
+                    outlier_thresh = st.number_input("Threshold (SDs)", min_value=0.1, step=0.5, key=ot_key)
+                elif outlier_method in ["Median Absolute Deviation (MAD)", "Double MAD"]:
+                    outlier_thresh = st.number_input("Threshold (MADs)", min_value=0.1, step=0.5, key=ot_key)
+                elif outlier_method == "Percentage Trimming":
+                    trim_key = f"{p}_out_trim_{block_id}"
+                    if trim_key not in st.session_state:
+                        st.session_state[trim_key] = 20.0
+                    outlier_thresh = st.number_input("Percent to Trim (each end)", min_value=1.0, max_value=49.9, step=0.5, key=trim_key)
+                if outlier_scope.startswith("Global"):
+                    if extra_filt and error_filt:
+                        st.info(f"ℹ️ Global bounds will be calculated from correct trials matching the Trial Filter (`{extra_filt}`), not from all of the participant's valid trials.")
+                    elif extra_filt:
+                        st.info(f"ℹ️ Global bounds will be calculated from trials matching the Trial Filter (`{extra_filt}`), not from all of the participant's valid trials.")
+                    elif error_filt:
+                        st.info("ℹ️ Global bounds will be calculated from the participant's correct trials, not from all of their valid trials.")
+                    else:
+                        st.info("ℹ️ Global bounds will be calculated from all of the participant's valid trials for this dependent variable.")
 
-            subsection_divider()
-            st.markdown('###### Condition Name Suffix')
-            suffix_val = st.text_input(
-                "Append a short label to all output column names for this analysis block (e.g. `_no_errors`).",
-                key=f"rt_suf_{block_id}",
-                placeholder="(Optional)"
-            )
+        subsection_divider()
+        st.markdown('###### Condition Name Suffix')
+        suffix_val = st.text_input(
+            "Append a short label to all output column names for this analysis block (e.g. `_no_errors`).",
+            key=f"{p}_suf_{block_id}",
+            placeholder="(Optional)"
+        )
 
-            # === Summary Measure ===
+        # === Summary Measure ===
+        measure = spec['measures'][0]
+        if len(spec['measures']) > 1:
             st.markdown('---')
             st.markdown('##### Summary Measure')
-            meas_key = f"rt_meas_{block_id}"
-            if no_dv:
-                st.session_state[meas_key] = "Count"
+            meas_key = f"{p}_meas_{block_id}"
+            if st.session_state.get(meas_key) not in (None, *spec['measures']):
+                st.session_state.pop(meas_key)  # e.g. Sum or Count from an older session
             measure = st.selectbox(
                 "What summary measure should be computed on the values in the DV?",
-                ["Mean", "Median", "Sum", "Count"],
-                key=meas_key, disabled=no_dv,
-                help="Count gives the number of trials in each condition that have a value in the "
-                     "DV (numbers or text). With the DV set to '(None)', every trial counts."
+                spec['measures'], key=meas_key)
+        elif not counts:
+            st.markdown('---')
+            st.markdown('##### Minimum Trials')
+        if measure in ("Mean", "Median"):
+            z_key = f"{p}_excl_zero_{block_id}"
+            if z_key not in st.session_state:
+                st.session_state[z_key] = True
+            exclude_zero_dv = st.checkbox(
+                "Exclude trials where the DV is 0",
+                key=z_key,
+                help="Runs before outlier rejection. Keep this ticked for raw RT columns, "
+                     "where an RT of 0 indicates a recording artifact. Untick it if 0 is a "
+                     "meaningful value for your dependent variable (e.g. difference scores, "
+                     "or log values — ln of an RT of exactly 1 s is 0). Trials with NaN are "
+                     "always excluded; negative values are always included."
             )
-            if measure in ("Mean", "Median"):
-                _rt_z_key = f"rt_excl_zero_{block_id}"
-                if _rt_z_key not in st.session_state:
-                    st.session_state[_rt_z_key] = True
-                exclude_zero_dv = st.checkbox(
-                    "Exclude trials where the DV is 0",
-                    key=_rt_z_key,
-                    help="Runs before outlier rejection. Keep this ticked for raw RT columns, "
-                         "where an RT of 0 indicates a recording artifact. Untick it if 0 is a "
-                         "meaningful value for your dependent variable (e.g. difference scores, "
-                         "or log values — ln of an RT of exactly 1 s is 0). Trials with NaN are "
-                         "always excluded; negative values are always included."
-                )
-                _rt_ms_key = f"rt_ms_{block_id}"
-                if _rt_ms_key not in st.session_state:
-                    st.session_state[_rt_ms_key] = False
-                convert_ms = st.checkbox("Convert s to ms", key=_rt_ms_key)
-            else:
-                exclude_zero_dv = True
-                convert_ms = False
-            rt_min_tr_key = f"rt_min_tr_{block_id}"
-            if rt_min_tr_key not in st.session_state:
-                st.session_state[rt_min_tr_key] = 1
-            block_min_trials_rt = st.number_input(
+            ms_key = f"{p}_ms_{block_id}"
+            if ms_key not in st.session_state:
+                st.session_state[ms_key] = False
+            convert_ms = st.checkbox("Convert s to ms", key=ms_key)
+        else:
+            exclude_zero_dv = True
+            convert_ms = False
+        block_min_trials = 1  # not used for Count: a condition without trials is 0
+        if not counts:
+            min_tr_key = f"{p}_min_tr_{block_id}"
+            if min_tr_key not in st.session_state:
+                st.session_state[min_tr_key] = 1
+            block_min_trials = st.number_input(
                 "Minimum trials per condition",
                 min_value=1,
-                key=rt_min_tr_key, disabled=measure == "Count",
-                help="If the number of valid trials (after filtering and outlier rejection) in a condition falls below this value, the result is set to NaN. Not used for Count."
+                key=min_tr_key,
+                help="If the number of valid trials (after filtering and outlier rejection) in a condition falls below this value, the result is set to NaN."
             )
-            if measure == "Count":
-                st.caption("Not used for Count: a condition without trials is reported as 0.")
 
-            if len(st.session_state.rt_blocks) > 1:
-                st.button("🗑️ Delete Block", key=f"rt_del_{block_id}", on_click=remove_rt_block, args=(block_id,), type="secondary")
+        if len(st.session_state[blocks_key]) > 1:
+            st.button("🗑️ Delete Block", key=f"{p}_del_{block_id}", on_click=remove_summary_block,
+                      args=(blocks_key, block_id), type="secondary")
 
-            # === Conditions Preview ===
-            block_label = f"Reaction Time block {idx + 1}"
-            missing = missing_analysis_columns(group_cols, dv_col, all_cols)
-            if missing:
-                issue = unavailable_column_message(block_label, missing)
-                rt_issues.append(issue)
-                st.warning(issue + " Restore the columns in preprocessing or change the selection.")
-            elif group_cols or dv_col:
-                if not dv_col or not group_cols:
-                    selection = "a dependent variable" if not dv_col else "grouping columns or (None)"
-                    issue = f"{block_label} is incomplete. Select {selection}."
-                    rt_issues.append(issue)
-                    st.warning(issue)
-                elif exclude_errors and not rt_corr_col:
-                    issue = (f"{block_label} has Exclude error trials ticked, but there is no accuracy "
-                             f"column matching `{dv_col}`. Untick it or choose another dependent variable."
-                             if not no_dv else
-                             f"{block_label} has Exclude error trials ticked, but with the dependent "
-                             f"variable set to (None) there is no matching accuracy column. Untick it "
-                             f"and add the accuracy condition to the trial filter instead "
-                             f"(e.g. `key_resp_corr == 1`).")
-                    rt_issues.append(issue)
-                    st.warning(issue)
-                elif not preprocessing_issues and filter_matches_no_trials(df_main_process, block_filt, _trial_filter_cache):
-                    issue = no_trials_issue(block_label, block_filt, errors=bool(error_filt), text=bool(extra_filt))
-                    rt_issues.append(issue)
-                    st.warning(issue)
-                elif not preprocessing_issues:
-                    # Build this block's configs atomically: collect into a local
-                    # list and commit to the shared list only on success, so a
-                    # mid-build failure can never leave a partial block in the
-                    # export. The name-dedup tracker is restored on failure for
-                    # the same reason.
-                    block_configs = []
-                    _tracker_backup = dict(rt_name_tracker)
-                    try:
-                        # No DV: names end in just "_count" (e.g. "a_count").
-                        dv_part = [] if no_dv else [clean_col_name(dv_col)]
-                        nan_cols_to_show = []
+        # === Conditions Preview ===
+        block_label = f"{spec['block_label']} {idx + 1}"
+        missing = missing_analysis_columns(group_cols, dv_col, all_cols)
+        if missing:
+            issue = unavailable_column_message(block_label, missing)
+            issues.append(issue)
+            st.warning(issue + " Restore the columns in preprocessing or change the selection.")
+        # A fresh Counts block (column (None), no filter) stays inactive; choosing
+        # a column or entering a filter starts it, so it can't be left out of
+        # the export without a warning.
+        elif group_cols or (dv_col and (not counts or dv_col != NO_DV)) or (counts and extra_filt):
+            if not dv_col or not group_cols:
+                selection = "a dependent variable" if not dv_col else "grouping columns or (None)"
+                issue = f"{block_label} is incomplete. Select {selection}."
+                issues.append(issue)
+                st.warning(issue)
+            elif exclude_errors and not corr_col:
+                issue = (f"{block_label} has Exclude error trials ticked, but there is no accuracy "
+                         f"column matching `{dv_col}`. Untick it or choose another dependent variable.")
+                issues.append(issue)
+                st.warning(issue)
+            elif not preprocessing_issues and filter_matches_no_trials(df_main_process, block_filt, _trial_filter_cache):
+                issue = no_trials_issue(block_label, block_filt, errors=bool(error_filt), text=bool(extra_filt))
+                issues.append(issue)
+                st.warning(issue)
+            elif not preprocessing_issues:
+                # Build this block's configs atomically: collect into a local
+                # list and commit to the shared list only on success, so a
+                # mid-build failure can never leave a partial block in the
+                # export. The name-dedup tracker is restored on failure for
+                # the same reason.
+                block_configs = []
+                _tracker_backup = dict(name_tracker)
+                try:
+                    # Counting all trials: names end in just "_count" (e.g. "a_count").
+                    dv_part = [] if no_dv else [clean_col_name(dv_col)]
+                    nan_cols_to_show = []
 
-                        if "(None)" in group_cols:
-                            base_name = '_'.join([*dv_part, measure.lower()])
-                            if suffix_val:
-                                base_name += suffix_val
-                            final_name = f"{base_name}_{rt_name_tracker.get(base_name, 0) + 1}" if base_name in rt_name_tracker else base_name
-                            if base_name in rt_name_tracker:
-                                rt_name_tracker[base_name] += 1
-                            else:
-                                rt_name_tracker[base_name] = 1
+                    def unique_name(base_name):
+                        if suffix_val:
+                            base_name += suffix_val
+                        return allocate_output_name(name_tracker, base_name, SUMMARY_DETAIL_SUFFIXES)
+
+                    shared = {
+                        "Dependent_Var": dv_col, "Measure": measure,
+                        "Extra_Logic": block_filt,
+                        "Text_Filter": extra_filt, "Error_Filter": error_filt,
+                        "convert_to_ms": convert_ms, "exclude_zero_dv": exclude_zero_dv,
+                        "enable_outliers": do_outlier,
+                        "outlier_scope": outlier_scope, "outlier_method": outlier_method, "outlier_thresh": outlier_thresh,
+                        "min_trials": block_min_trials, "suffix": suffix_val,
+                        "block_num": idx + 1,
+                    }
+                    if "(None)" in group_cols:
+                        block_configs.append({
+                            "Condition_Name": unique_name('_'.join([*dv_part, measure.lower()])),
+                            "Filter_Logic": block_filt, "Factor_Logic": "", **shared,
+                            "group_cols": [], "row_values": {}
+                        })
+                    else:
+                        # Apply filter first so the condition list reflects the filtered data.
+                        # Gate on _check_expr_safety so a dunder/import expression can't reach
+                        # df.query here (the analysis stage guards the same filter via
+                        # safe_query). Stay silent on failure — this preview re-runs on every
+                        # keystroke, so emitting a warning would spam and risk the tab flash.
+                        _kept = apply_trial_filter(df_main_process, block_filt, _trial_filter_cache)
+                        filtered_df = df_main_process if _kept is None else _kept
+
+                        combs = sort_combs(filtered_df[group_cols].drop_duplicates(), group_cols)
+                        nan_mask = combs.isnull().any(axis=1)
+                        nan_combs = combs[nan_mask]
+                        combs = combs[~nan_mask]
+
+                        # Refuse before the per-condition work, not after.
+                        if len(combs) > MAX_CONDITIONS_PER_BLOCK:
+                            raise _TooManyConditions(len(combs))
+
+                        for col in group_cols:
+                            if not nan_combs.empty and nan_combs[col].isnull().any():
+                                nan_cols_to_show.append(col)
+
+                        for _, row in combs.iterrows():
+                            name_parts = [format_col_val_label(c, row[c]) if include_col_names else format_val_for_name(row[c]) for c in group_cols]
+                            final_name = unique_name('_'.join([*name_parts, *dv_part, measure.lower()]))
+                            # Backtick the column (PsychoPy enforces identifier-safe
+                            # names, but other tools' output may not be — e.g. a
+                            # column named 2back) and escape the value properly.
+                            parts = [f"`{col}` == {fmt_query_value(row[col])}" for col in group_cols]
+                            base_logic = " and ".join(parts)
+                            final_logic = f"({base_logic}) and ({block_filt})" if block_filt else base_logic
                             block_configs.append({
-                                "Condition_Name": final_name,
-                                "Filter_Logic": block_filt,
-                                "Dependent_Var": dv_col, "Measure": measure,
-                                "Factor_Logic": "", "Extra_Logic": block_filt,
-                                "Text_Filter": extra_filt, "Error_Filter": error_filt,
-                                "convert_to_ms": convert_ms, "exclude_zero_dv": exclude_zero_dv,
-                                "enable_outliers": do_outlier,
-                                "outlier_scope": outlier_scope, "outlier_method": outlier_method, "outlier_thresh": outlier_thresh,
-                                "min_trials": block_min_trials_rt, "suffix": suffix_val,
-                                "block_num": idx + 1, "group_cols": [], "row_values": {}
+                                "Condition_Name": final_name, "Filter_Logic": final_logic,
+                                "Factor_Logic": base_logic, **shared,
+                                "group_cols": group_cols,
+                                "row_values": {col: row[col] for col in group_cols}
                             })
-                        else:
-                            # Apply filter first so the condition list reflects the filtered data.
-                            # Gate on _check_expr_safety so a dunder/import expression can't reach
-                            # df.query here (the analysis stage guards the same filter via
-                            # safe_query). Stay silent on failure — this preview re-runs on every
-                            # keystroke, so emitting a warning would spam and risk the tab flash.
-                            _kept = apply_trial_filter(df_main_process, block_filt, _trial_filter_cache)
-                            filtered_df = df_main_process if _kept is None else _kept
 
-                            combs = sort_combs(filtered_df[group_cols].drop_duplicates(), group_cols)
-                            nan_mask = combs.isnull().any(axis=1)
-                            nan_combs = combs[nan_mask]
-                            combs = combs[~nan_mask]
+                    configs.extend(block_configs)
+                    if block_configs:
+                        preview_df = pd.DataFrame(block_configs)[["Condition_Name", "Filter_Logic", "Dependent_Var"]]
+                        st.dataframe(
+                            preview_df.replace({"Filter_Logic": {"": "All trials"}}),
+                            width="stretch", hide_index=True
+                        )
+                    else:
+                        st.caption("No conditions to preview — no value combinations remain (check the trial filter and missing values).")
+                    if nan_cols_to_show:
+                        nan_labels = [f"`{col} == nan`" for col in nan_cols_to_show]
+                        st.caption(f"Conditions not included (column contains missing values): {', '.join(nan_labels)}")
+                except Exception as error:
+                    name_tracker.clear()
+                    name_tracker.update(_tracker_backup)
+                    issue = condition_build_issue(block_label, error)
+                    issues.append(issue)
+                    st.warning(issue)
 
-                            # Refuse before the per-condition work, not after.
-                            if len(combs) > MAX_CONDITIONS_PER_BLOCK:
-                                raise _TooManyConditions(len(combs))
 
-                            for col in group_cols:
-                                if not nan_combs.empty and nan_combs[col].isnull().any():
-                                    nan_cols_to_show.append(col)
+async def summary_tab(spec, name_tracker):
+    """Draw a summary-measure tab; return its conditions and block issues.
+    name_tracker is shared by all analysis tabs (see analysis_names)."""
+    st.subheader(spec['title'])
+    st.markdown(spec['intro'])  # body text: a caption is small and light grey
+    configs, issues = [], []
+    for idx, block_id in enumerate(st.session_state[spec['blocks']]):
+        summary_block(spec, idx, block_id, name_tracker, configs, issues)
 
-                            for _, row in combs.iterrows():
-                                name_parts = [format_col_val_label(c, row[c]) if include_col_names else format_val_for_name(row[c]) for c in group_cols]
-                                base_name = '_'.join([*name_parts, *dv_part, measure.lower()])
-                                if suffix_val:
-                                    base_name += suffix_val
-                                final_name = f"{base_name}_{rt_name_tracker.get(base_name, 0) + 1}" if base_name in rt_name_tracker else base_name
-                                if base_name in rt_name_tracker:
-                                    rt_name_tracker[base_name] += 1
-                                else:
-                                    rt_name_tracker[base_name] = 1
-                                # Backtick the column (PsychoPy enforces identifier-safe
-                                # names, but other tools' output may not be — e.g. a
-                                # column named 2back) and escape the value properly.
-                                parts = [f"`{col}` == {fmt_query_value(row[col])}" for col in group_cols]
-                                base_logic = " and ".join(parts)
-                                final_logic = f"({base_logic}) and ({block_filt})" if block_filt else base_logic
-                                block_configs.append({
-                                    "Condition_Name": final_name, "Filter_Logic": final_logic,
-                                    "Dependent_Var": dv_col, "Measure": measure,
-                                    "Factor_Logic": base_logic, "Extra_Logic": block_filt,
-                                    "Text_Filter": extra_filt, "Error_Filter": error_filt,
-                                    "convert_to_ms": convert_ms, "exclude_zero_dv": exclude_zero_dv,
-                                    "enable_outliers": do_outlier,
-                                    "outlier_scope": outlier_scope, "outlier_method": outlier_method, "outlier_thresh": outlier_thresh,
-                                    "min_trials": block_min_trials_rt, "suffix": suffix_val,
-                                    "block_num": idx + 1, "group_cols": group_cols,
-                                    "row_values": {col: row[col] for col in group_cols}
-                                })
-
-                        rt_preview_configs.extend(block_configs)
-                        if block_configs:
-                            preview_df = pd.DataFrame(block_configs)[["Condition_Name", "Filter_Logic", "Dependent_Var"]]
-                            st.dataframe(
-                                preview_df.replace({"Filter_Logic": {"": "All trials"}}),
-                                width="stretch", hide_index=True
-                            )
-                        else:
-                            st.caption("No conditions to preview — no value combinations remain (check the trial filter and missing values).")
-                        if nan_cols_to_show:
-                            nan_labels = [f"`{col} == nan`" for col in nan_cols_to_show]
-                            st.caption(f"Conditions not included (column contains missing values): {', '.join(nan_labels)}")
-                    except Exception as error:
-                        rt_name_tracker.clear()
-                        rt_name_tracker.update(_tracker_backup)
-                        issue = condition_build_issue(block_label, error)
-                        rt_issues.append(issue)
-                        st.warning(issue)
-
-    st.button(" (+) Add New Analysis Block", on_click=add_rt_block)
+    st.button(" (+) Add New Analysis Block", key=f"{spec['prefix']}_add_btn",
+              on_click=add_summary_block, args=(spec['blocks'],))
     st.markdown("---")
     st.caption("Click 'Preview Results' to display the result below. Use 'Run Analysis & Prepare Downloads' in the sidebar to prepare the analysis ZIP.")
-    rt_preview_blocked = bool(preprocessing_issues or rt_issues)
-    rt_preview_clicked = st.button("▶ Preview Results", key="rt_preview_btn", disabled=rt_preview_blocked)
-    if rt_preview_clicked and not rt_preview_blocked and rt_preview_configs:
+    blocked = bool(preprocessing_issues or issues)
+    clicked = st.button("▶ Preview Results", key=f"{spec['prefix']}_preview_btn", disabled=blocked)
+    if clicked and not blocked and configs:
         # stlite: same fast/fallback calculation with Paco-style Cancel.
         res_df = await run_with_progress(analyze_data_blocks_steps(
-            df_main_process, rt_preview_configs, actual_group_col, cols_to_export,
-            glob_settings, mode="RT", name_col=name_col), "cancel_rt_preview", cancel_analysis,
-            busy_message="Preparing reaction-time preview…")
-        st.dataframe(organize_final_columns(res_df, cols_to_export), width="stretch")
+            df_main_process, configs, actual_group_col, cols_to_export,
+            glob_settings, mode="RT", name_col=name_col), f"cancel_{spec['prefix']}_preview", cancel_analysis,
+            busy_message=spec['busy'])
+        st.dataframe(organize_final_columns(res_df, cols_to_export, [c['Condition_Name'] for c in configs]), width="stretch")
         _funnel = st.session_state.get("_trial_funnel_RT")
         if _funnel:
-            st.caption(funnel_summary(_funnel, "RT", summary_unit, glob_settings['show_counts']))
+            st.caption(funnel_summary(_funnel, "RT", summary_unit, glob_settings['show_counts'],
+                                      label=spec['block_label']))
+    return configs, issues
+
+
+# Output names are unique across the whole analysis: the four tabs share one
+# tracker, filled in tab order, and it starts with the columns every results
+# row already has (identity, metadata, global trial counts). A condition named
+# like one of these gets a numbered name instead of overwriting it, and two tabs
+# can't produce the same column (which the merge would rename to _x/_y).
+dv_kind_cache = {}  # column -> dv_kind() on the preprocessed data, for this rerun
+analysis_names = {name: 1 for name in dict.fromkeys(
+    [actual_group_col, name_col, *cols_to_export, *GLOBAL_COUNT_COLS])}
+
+with tab_rt:
+    rt_preview_configs, rt_issues = await summary_tab(AVERAGES_SPEC, analysis_names)
 
 # --- TAB 3: ERROR ANALYSIS ---
 with tab_err:
-    st.subheader("Error Rate Analysis")
+    st.subheader("Proportions")
+    st.markdown("Percentage of trials per condition, e.g. error rates or accuracy.")
     err_preview_configs = []
-    err_name_tracker = {}
+    err_name_tracker = analysis_names
     err_issues = []
 
     for idx, block_id in enumerate(st.session_state.err_blocks):
@@ -4315,7 +4704,7 @@ with tab_err:
             st.markdown('---')
             st.markdown('##### Define Ratio')
             st.markdown(
-                '<p style="font-size:0.875rem;color:#333;max-width:680px;margin:0 0 0.4rem 0;">'
+                '<p style="font-size:0.875rem;opacity:0.85;max-width:680px;margin:0 0 0.4rem 0;">'
                 'Specify which values in the target column contribute to the numerator '
                 'and which values contribute to the denominator. '
                 'Separate multiple values with commas (e.g. <code>0, 1</code>). '
@@ -4376,10 +4765,21 @@ with tab_err:
                 help="Apply a pandas query filter before calculating the error rate. Examples: `block in [1, 2]` or `trials_thisN >= 4`."
             )
             extra_filt_err = extra_filt_err.strip().replace('\n', ' ')
+
+            def err_filter_rows():
+                """(rows, cache) this block's trial filter applies to: with "Exclude
+                trials with no response", the eligible trials, as in the calculation
+                (condition list, filter summary and no-trials check alike). Without
+                a filter nothing is copied."""
+                if not extra_filt_err:
+                    return df_main_process, _trial_filter_cache
+                return eligible_proportion_rows(df_main_process, available_rt_col, _trial_filter_cache)
+
             if (extra_filt_err and not preprocessing_issues and groups
                     and all(c in df_main_process.columns for c in groups if c != "(None)")):
-                _summary = filter_summary(df_main_process, extra_filt_err, _trial_filter_cache,
-                                          actual_group_col, groups, summary_unit, available_rt_col)
+                _rows, _cache = err_filter_rows()
+                _summary = filter_summary(_rows, extra_filt_err, _cache, actual_group_col, groups,
+                                          summary_unit, available_rt_col)
                 if _summary:
                     st.caption(_summary)
 
@@ -4409,7 +4809,8 @@ with tab_err:
                 st.button("🗑️ Delete Block", key=f"err_del_{block_id}", on_click=remove_err_block, args=(block_id,), type="secondary")
 
             # === Conditions Preview ===
-            block_label = f"Error Rate block {idx + 1}"
+            block_label = f"Proportions block {idx + 1}"
+
             missing = missing_analysis_columns(groups, target_col, all_cols)
             if missing:
                 issue = unavailable_column_message(block_label, missing)
@@ -4421,7 +4822,7 @@ with tab_err:
                 err_issues.append(issue)
                 st.warning(issue)
             elif (groups and target_col and not preprocessing_issues
-                  and filter_matches_no_trials(df_main_process, extra_filt_err, _trial_filter_cache)):
+                  and filter_matches_no_trials(err_filter_rows()[0], extra_filt_err, err_filter_rows()[1])):
                 issue = no_trials_issue(block_label, extra_filt_err)
                 err_issues.append(issue)
                 st.warning(issue)
@@ -4444,7 +4845,7 @@ with tab_err:
                         # filter excludes (e.g. cond != 'none') still becomes a
                         # condition and yields an all-NaN output column. Same safety
                         # gate and silent fallback as the RT preview.
-                        _kept = apply_trial_filter(df_main_process, extra_filt_err, _trial_filter_cache)
+                        _kept = apply_trial_filter(err_filter_rows()[0], extra_filt_err, err_filter_rows()[1])
                         filtered_df = df_main_process if _kept is None else _kept
                         combs = sort_combs(filtered_df[groups].drop_duplicates(), groups)
                         # Drop condition combinations with a missing grouping value, as
@@ -4469,11 +4870,7 @@ with tab_err:
                                 name_parts = [format_val_for_name(row[c]) for c in groups]
 
                             base_name = f"{'_'.join(name_parts)}_{clean_tgt}{suffix_val}"
-                            final_name = f"{base_name}_{err_name_tracker.get(base_name, 0) + 1}" if base_name in err_name_tracker else base_name
-                            if base_name in err_name_tracker:
-                                err_name_tracker[base_name] += 1
-                            else:
-                                err_name_tracker[base_name] = 1
+                            final_name = allocate_output_name(err_name_tracker, base_name, PROPORTION_DETAIL_SUFFIXES)
 
                             # Same backtick + escape treatment as the RT tab.
                             parts = [f"`{col}` == {fmt_query_value(row[col])}" for col in groups]
@@ -4499,11 +4896,7 @@ with tab_err:
                             })
                     else:
                         base_name = f"{clean_tgt}{suffix_val}"
-                        final_name = f"{base_name}_{err_name_tracker.get(base_name, 0) + 1}" if base_name in err_name_tracker else base_name
-                        if base_name in err_name_tracker:
-                            err_name_tracker[base_name] += 1
-                        else:
-                            err_name_tracker[base_name] = 1
+                        final_name = allocate_output_name(err_name_tracker, base_name, PROPORTION_DETAIL_SUFFIXES)
 
                         full_denom_calc = denom_logic_only
                         if extra_filt_err.strip():
@@ -4554,11 +4947,18 @@ with tab_err:
         res_df = await run_with_progress(analyze_data_blocks_steps(
             df_main_process, err_preview_configs, actual_group_col, cols_to_export,
             glob_settings, mode="Error", name_col=name_col), "cancel_err_preview", cancel_analysis,
-            busy_message="Preparing error-rate preview…")
-        st.dataframe(organize_final_columns(res_df, cols_to_export), width="stretch")
+            busy_message="Preparing proportions preview…")
+        st.dataframe(organize_final_columns(res_df, cols_to_export, [c['Condition_Name'] for c in err_preview_configs]), width="stretch")
         _funnel = st.session_state.get("_trial_funnel_Error")
         if _funnel:
-            st.caption(funnel_summary(_funnel, "Error", summary_unit, glob_settings['show_counts']))
+            st.caption(funnel_summary(_funnel, "Error", summary_unit, glob_settings['show_counts'],
+                                      label="Proportions block"))
+
+# --- SUMS AND COUNTS TABS ---
+with tab_sum:
+    sum_preview_configs, sum_issues = await summary_tab(SUMS_SPEC, analysis_names)
+with tab_count:
+    count_preview_configs, count_issues = await summary_tab(COUNTS_SPEC, analysis_names)
 
 # --- DOWNLOAD LOGIC ---
 # Snapshot semantics: clicking "Run Analysis & Prepare Downloads" computes the
@@ -4579,11 +4979,12 @@ current_config_slot.download_button(
 # All inputs are small and rebuilt on every rerun anyway, so this is cheap.
 _live_sig = json.dumps(
     [st.session_state.get("_last_parsed_sig"), glob_settings, group_method,
-     part_col_select, preprocessing_report, rt_preview_configs, err_preview_configs, current_config_json],
+     part_col_select, preprocessing_report, rt_preview_configs, err_preview_configs,
+     sum_preview_configs, count_preview_configs, current_config_json],
     default=str, sort_keys=True,
 )
 
-export_issues = preprocessing_issues + rt_issues + err_issues
+export_issues = preprocessing_issues + rt_issues + err_issues + sum_issues + count_issues
 if export_issues:
     analysis_issue_slot.warning(
         "Results cannot be prepared until these block warnings are resolved.\n\n"
@@ -4597,30 +4998,34 @@ if run_analysis_clicked and not export_issues:
         _analysis_slot, 'cancel_analysis', cancel_analysis, 'Preparing results…')
     try:
         _t_analysis = time.perf_counter()  # stlite: diagnostics
-        df_rt_res = await await_steps(analyze_data_blocks_steps(
-            df_main_process, rt_preview_configs, actual_group_col, cols_to_export,
-            glob_settings, mode="RT", name_col=name_col), _analysis_status) if rt_preview_configs else pd.DataFrame()  # stlite
-        df_err_res = await await_steps(analyze_data_blocks_steps(
-            df_main_process, err_preview_configs, actual_group_col, cols_to_export,
-            glob_settings, mode="Error", name_col=name_col), _analysis_status) if err_preview_configs else pd.DataFrame()  # stlite
+        # One calculation per tab, merged in tab order: Averages, Proportions,
+        # Sums, Counts.
+        tab_results = []
+        for _configs, _mode in ((rt_preview_configs, "RT"), (err_preview_configs, "Error"),
+                                (sum_preview_configs, "RT"), (count_preview_configs, "RT")):
+            if _configs:
+                tab_results.append(await await_steps(analyze_data_blocks_steps(
+                    df_main_process, _configs, actual_group_col, cols_to_export,
+                    glob_settings, mode=_mode, name_col=name_col), _analysis_status))  # stlite
+        tab_results = [r for r in tab_results if not r.empty]
 
-        if df_rt_res.empty and df_err_res.empty:
+        if not tab_results:
             st.sidebar.error("No analysis configured!")
             # A failed run must not leave stale files on offer.
             st.session_state.pop('_export_snapshot', None)
         else:
-            if df_rt_res.empty: final_df = df_err_res
-            elif df_err_res.empty: final_df = df_rt_res
-            else:
-                common = list(set(df_rt_res.columns) & set(df_err_res.columns))
+            final_df = tab_results[0]
+            glob_counts = ["trls_total", "trls_missing", "trls_extreme_global", "trls_valid_global"]
+            for other in tab_results[1:]:
+                common = list(set(final_df.columns) & set(other.columns))
                 merge_on = [actual_group_col] + [c for c in cols_to_export if c in common]
-                glob_counts = ["trls_total", "trls_missing", "trls_extreme_global", "trls_valid_global"]
                 for gc in glob_counts:
                     if gc in common: merge_on.append(gc)
                 merge_on = list(dict.fromkeys(merge_on))
-                final_df = pd.merge(df_rt_res, df_err_res, on=merge_on, how='outer')
+                final_df = pd.merge(final_df, other, on=merge_on, how='outer')
 
-            final_df = organize_final_columns(final_df, cols_to_export)
+            final_df = organize_final_columns(final_df, cols_to_export, [c['Condition_Name'] for c in (
+                rt_preview_configs + err_preview_configs + sum_preview_configs + count_preview_configs)])
             _now = datetime.datetime.now()
             _ts = _now.strftime("%Y-%m-%d_%H-%M-%S")
             folder = f'francis_analysis_{_ts}'
@@ -4629,7 +5034,8 @@ if run_analysis_clicked and not export_issues:
                  'load_messages': _load_msgs, 'upload_signature': st.session_state.get('_last_parsed_sig'),
                  'row_counts': (len(df_raw), len(df_main_process), len(final_df)),
                  'runtime_versions': runtime_versions},
-                rt_preview_configs, err_preview_configs, group_method, part_col_select, preprocessing_report
+                rt_preview_configs, err_preview_configs, group_method, part_col_select, preprocessing_report,
+                sum_configs=sum_preview_configs, count_configs=count_preview_configs
             )
             st.session_state._export_snapshot = {
                 'zip': await await_steps(analysis_zip_steps(final_df, report, current_config_json, folder, _now),
@@ -4639,7 +5045,7 @@ if run_analysis_clicked and not export_issues:
                 'signature': _live_sig,
             }
         st.session_state._diag_analysis = time.perf_counter() - _t_analysis  # stlite
-        if not (df_rt_res.empty and df_err_res.empty):
+        if tab_results:
             st.sidebar.success("✅ Analysis ZIP is ready to download.")
             st.set_page_config(page_title="✅ Results ready · Francis")
     finally:
