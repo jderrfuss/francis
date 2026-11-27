@@ -41,10 +41,12 @@ while you use Francis.
 - **Preprocessing pipeline** (ordered, code-free blocks): derive new columns
   (arithmetic, shift, recode, concatenate, or a free-form formula), remove
   trials with missing/unwanted values, and reject extreme reaction times.
-- **Reaction time analysis:** per-condition mean / median / sum / count with
+- **Averages:** per-condition mean or median (e.g. of reaction times), with
   optional outlier rejection (SD, MAD, Double MAD, or percentage trimming).
-- **Error rate analysis:** flexible numerator/denominator ratios for error or
-  accuracy rates, with optional exclusion of no-response trials.
+- **Proportions:** flexible numerator/denominator ratios for error or accuracy
+  rates, with optional exclusion of no-response trials.
+- **Sums and counts:** per-condition sums (e.g. points or questionnaire scores)
+  and trial counts (e.g. how often each response option was chosen).
 - **Reproducibility:** save and reload your full configuration as JSON. Each
   analysis download contains the results, a human-readable settings report and
   the exact configuration used.
