@@ -45,6 +45,7 @@ import io
 import re
 import ast
 import math
+import tokenize
 import os
 import sys
 import uuid
@@ -56,7 +57,9 @@ import time  # stlite: timings for the diagnostics panel
 import asyncio  # stlite: cooperative progress / cancellation
 import gc  # stlite: release obsolete datasets before another upload
 import copy  # stlite: preserve setup while a replacement decision is pending
-from analysis_engine import NO_DV, analyze_vectorised_steps  # stlite: fast analysis
+from analysis_engine import (  # stlite: fast analysis
+    NO_DV, analyze_vectorised_steps, AnalysisUnits, FilterOutcomes, select_units_steps, query_unit,
+    condition_rows, error_text, unit_frame, SELECTED, EMPTY, SKIPPED, FAILED, UNDECIDED, STAGE_LABELS)
 
 # stlite: shallow frames isolate writes without eagerly copying every column.
 pd.options.mode.copy_on_write = True
@@ -177,7 +180,7 @@ async def run_with_progress(steps, key, on_cancel, container=None, busy_message=
 def release_dataset():
     for key in list(st.session_state):
         if key in ('_df_raw', '_name_col', '_load_msgs', '_pipeline_cache',
-                   '_raw_file_counts', '_export_snapshot', '_preproc_snapshot',
+                   '_raw_file_counts', '_export_snapshot', '_export_attempt', '_preproc_snapshot',
                    '_last_parsed_sig', '_current_upload_transition',
                    '_applied_config_file_id') or key.startswith(('_pp_', '_formula_err_')):
             st.session_state.pop(key, None)
@@ -717,6 +720,14 @@ class _TooManyConditions(Exception):
     MAX_CONDITIONS_PER_BLOCK conditions (almost always a continuous column picked
     by mistake). Carries the offending count in args[0]."""
 
+# Separate work limit for listing conditions when a trial filter gives no plain
+# true/false value per trial: each candidate value combination of each such
+# participant is then checked with its own query.
+MAX_CANDIDATE_CHECKS = 10_000
+
+class _TooManyCandidates(Exception):
+    """Listing conditions would need more than MAX_CANDIDATE_CHECKS queries."""
+
 # --- OUTLIER CALCULATION FUNCTIONS ---
 
 def calculate_mad_bounds(series, threshold):
@@ -807,7 +818,26 @@ _FORMULA_MATH_FUNCTIONS = {
 # only ever looked up as a column label — never evaluated as code — so swapping
 # each one for a placeholder identifier is safe and preserves the surrounding
 # structure for validation.
-_BACKTICK_RE = re.compile(r'`[^`]*`')
+# Quote-aware, like pandas' own tokenizer: a backtick inside a quoted text value
+# (label == "`go`") is part of the text, not the start of a column name.
+_BACKTICK_RE = re.compile(r"""('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")|`[^`]*`""")
+
+
+def _without_backticks(expr):
+    """expr with each backticked column name replaced by a placeholder name."""
+    return _BACKTICK_RE.sub(lambda m: m.group(1) or '_fg_col_', expr)
+
+
+def _has_comment(cleaned):
+    """True if the expression contains a # comment (not # inside quoted text).
+    In a trial filter a comment would swallow what Francis appends to it (e.g.
+    the closing bracket of a condition), so trial filters may not contain
+    comments. Recode conditions and formulas are used as entered and may."""
+    try:
+        return any(token.type == tokenize.COMMENT
+                   for token in tokenize.generate_tokens(io.StringIO(cleaned).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return False   # unreadable anyway: ast.parse reports it
 
 # The arithmetic operators allowed above can still exhaust CPU / memory
 # when both operands are constants: pandas folds a pure-constant subexpression in
@@ -953,7 +983,7 @@ def _check_expr_safety(expr, *, allow_math=False):
     also rejected here)."""
     if not expr or not expr.strip():
         return True
-    cleaned = _BACKTICK_RE.sub('_fg_col_', expr)
+    cleaned = _without_backticks(expr)
     try:
         tree = ast.parse(cleaned, mode='eval')
     except (SyntaxError, ValueError):
@@ -970,24 +1000,6 @@ def _check_expr_safety(expr, *, allow_math=False):
     except (_ExprTooHeavy, RecursionError):
         return False
     return True
-
-def safe_query(df, expr):
-    """Query with scope isolation (blocks @variable injection) and user-friendly error reporting."""
-    if not _check_expr_safety(expr):
-        st.warning(
-            f"Filter expression was blocked: `{expr}`. Only column names, numbers, "
-            "comparisons, arithmetic and `in [...]` are allowed — method calls "
-            "(e.g. `.str.contains`) and attribute access are not permitted."
-        )
-        raise ValueError(f"Unsafe expression blocked: {expr}")
-    try:
-        return df.query(expr, local_dict={}, global_dict={})
-    except pd.errors.UndefinedVariableError:
-        st.warning(f"Filter references an undefined variable — remove any `@` references: `{expr}`")
-        raise
-    except (ValueError, SyntaxError) as e:
-        st.warning(f"Invalid filter syntax: `{expr}` — {e}")
-        raise
 
 def organize_final_columns(df, meta_cols, results=()):
     """Order: metadata, global counts, results (in calculation order), then
@@ -1083,7 +1095,7 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
         loaded, preprocessed, results = row_counts
         lines.append(f"- **Rows** — {loaded:,} loaded, {preprocessed:,} after preprocessing, {results:,} in results.")
     lines.append(f"- **Participant Column:** {part_col}")
-    lines.append(f"- **Grouping Method:** {group_method}")
+    lines.append(f"- **One Results Row Per:** {effective_grouping_label(group_method, part_col)}")
     lines.append(f"- **Metadata Columns Kept:** {', '.join(settings.get('keep_cols', [])) if settings.get('keep_cols') else '(None)'}")
     if retention := settings.get('data_retention'):
         for kind, count in retention['loaded'].items():
@@ -1304,6 +1316,12 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
     _append_summary_section("Sums", sum_configs)
     _append_summary_section("Counts", count_configs)
 
+    if failed := settings.get('failed_evaluations'):
+        _next_sec += 1
+        lines.append(f"## {_next_sec}. Filter Evaluations That Failed")
+        lines.extend(failed)
+        lines.append("")
+
     return "\n".join(lines)
 
 # --- TRANSFORMATION ENGINE ---
@@ -1354,6 +1372,11 @@ def parse_recode_number(value, label):
     return number
 
 
+class RecodeRuleError(ValueError):
+    """A Recode rule that can't be applied: the block stops (never a column of
+    default values that looks like a result)."""
+
+
 def apply_conditional_column(df, cfg, warn=None):  # stlite
     """Evaluate ordered rules and assign output values to a new column.
     Rules are (condition_str, output_value) pairs; first match wins.
@@ -1391,13 +1414,17 @@ def apply_conditional_column(df, cfg, warn=None):  # stlite
         if not cond_str:
             continue
         if not _check_expr_safety(cond_str):
-            warn(f"⚠️ Conditional column '{new_col}': rule `{cond_str}` was blocked (unsafe expression).")
-            continue
+            raise RecodeRuleError(
+                f"The rule `{cond_str}` uses something Francis does not allow. Only column names, numbers, "
+                "text, comparisons, arithmetic and lists are allowed; method calls (e.g. `.str.contains`) "
+                "and attribute access are not.")
         try:
             matched_idx = df_out.query(cond_str, local_dict={}, global_dict={}, engine='python').index
-            result.loc[matched_idx] = out_val
+        except MemoryError:
+            raise RecodeRuleError(f"Francis ran out of memory applying the rule `{cond_str}`.") from None
         except Exception as e:
-            warn(f"⚠️ Conditional column '{new_col}': rule `{cond_str}` failed and was skipped: {e}")
+            raise RecodeRuleError(f"The rule `{cond_str}` can't be applied: {error_text(e)}") from e
+        result.loc[matched_idx] = out_val
 
     df_out[new_col] = result
     return df_out
@@ -1426,8 +1453,19 @@ def dv_kind(values):
     return 'numeric' if numeric.all() else 'none' if not numeric.any() else 'mixed'
 
 
-def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", name_col='file_name'):  # stlite: original semantics
+class _QueryFailed(Exception):
+    """A required filter query failed; its outcome is already recorded."""
+
+
+def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", name_col='file_name',
+                         outcomes=None):  # stlite: original semantics
+    """Each participant (or file) on its own: the reference semantics.
+
+    Filter queries that fail are recorded in outcomes (per condition, unit and
+    stage) instead of warning once per participant; their results are blank."""
     if not blocks: return pd.DataFrame()
+    if outcomes is None:
+        outcomes = FilterOutcomes(mode)
 
     results = []
     final_configs = []
@@ -1453,6 +1491,18 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
     
     config_df = pd.DataFrame(final_configs)
     grouped = df.groupby(group_col)
+    outcomes.set_units(list(grouped.size().index))
+
+    def run_query(frame, expression, row, stage, sub_i):
+        try:
+            selected = query_unit(frame, expression, _check_expr_safety)
+        except MemoryError:
+            raise
+        except Exception as error:
+            outcomes.record(row, stage, expression, sub_i, FAILED, error_text(error))
+            raise _QueryFailed() from error
+        outcomes.record(row, stage, expression, sub_i, SELECTED if len(selected) else EMPTY)
+        return selected
     
     for sub_i, (sub_id, sub_df) in enumerate(grouped):
         yield sub_i, grouped.ngroups, "Analysing participants (compatibility)"  # stlite
@@ -1501,16 +1551,24 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                     group_cols = row.get('group_cols')
                     ungrouped = isinstance(group_cols, list) and not group_cols
                     trial_filter = row['Filter_Logic']
-                    selected = valid_df if ungrouped and not trial_filter else safe_query(valid_df, trial_filter)
+                    if ungrouped and not trial_filter:
+                        selected = valid_df
+                        outcomes.record(row, "trial filter", '', sub_i, SELECTED)
+                    else:
+                        selected = run_query(valid_df, trial_filter, row, "trial filter", sub_i)
                     cond_data = selected.copy(deep=False)  # stlite
                     n_post_filter = len(cond_data)
                     if settings['show_counts']:
                         if ungrouped or row.get('Factor_Logic'):
                             try:
-                                n_pre = len(valid_df) if ungrouped else len(safe_query(valid_df, row['Factor_Logic']))
-                                row_res[f"{c_name}_trls_pre_filter"] = n_pre
-                                row_res[f"{c_name}_trls_rejected_by_filter"] = n_pre - n_post_filter
-                            except Exception: pass
+                                n_pre = len(valid_df) if ungrouped else len(run_query(
+                                    valid_df, row['Factor_Logic'], row, "pre-filter count", sub_i))
+                                rejected = n_pre - n_post_filter
+                            except _QueryFailed:
+                                # Only the count is unknown; the result stands.
+                                n_pre = rejected = np.nan
+                            row_res[f"{c_name}_trls_pre_filter"] = n_pre
+                            row_res[f"{c_name}_trls_rejected_by_filter"] = rejected
                         row_res[f"{c_name}_trls_post_filter"] = n_post_filter
 
                     # Count only needs to know a trial has a value, so a DV
@@ -1567,16 +1625,7 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                                 # No fallback to all trials: bounds from trials the
                                 # filter should exclude would change the result. If the
                                 # filter can't be applied, the result is left empty.
-                                try:
-                                    base_df = safe_query(valid_df, o_base_logic)
-                                except (pd.errors.UndefinedVariableError, ValueError, SyntaxError):
-                                    raise  # safe_query has warned; caught below (empty result)
-                                except Exception as error:
-                                    st.warning(
-                                        f"⚠️ Global outlier bounds for '{c_name}' ({sub_id}) use the trial "
-                                        f"filter, which can't be applied to this participant's trials "
-                                        f"({type(error).__name__}: {error}). The result is left empty.")
-                                    raise ValueError("Global outlier base filter failed") from error
+                                base_df = run_query(valid_df, o_base_logic, row, "outlier base", sub_i)
                             
                             v_base = pd.to_numeric(base_df[c_dv], errors='coerce')
                             # Mirror the condition-level exclusion so global bounds are
@@ -1641,8 +1690,12 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                             val *= 1000
                             val = round(val)
                     row_res[c_name] = val
+                except _QueryFailed:
+                    row_res[c_name] = np.nan  # recorded in outcomes
                 except (pd.errors.UndefinedVariableError, ValueError, SyntaxError):
-                    row_res[c_name] = np.nan  # Warning already shown by safe_query
+                    row_res[c_name] = np.nan
+                except MemoryError:
+                    raise  # a run-level failure, never a blank result
                 except Exception as e:
                     row_res[c_name] = np.nan
                     st.warning(f"⚠️ Unexpected error computing '{c_name}' for '{sub_id}': {type(e).__name__}: {e}")
@@ -1656,15 +1709,24 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                         rt_vals = pd.to_numeric(err_base_df[rt_col_for_to], errors='coerce')
                         err_base_df = err_base_df[rt_vals.notna()]
 
-                    denom_df = safe_query(err_base_df, row['Filter_Logic_Denominator'])
+                    denom_df = run_query(err_base_df, row['Filter_Logic_Denominator'], row, "denominator", sub_i)
                     err_min = row.get('min_trials', 1)
                     if len(denom_df) < err_min:
+                        outcomes.record(row, "numerator", row['Numerator_Logic'], sub_i, SKIPPED)
                         row_res[c_name] = np.nan
                         if settings['show_counts']:
                             row_res[f"{c_name}_denom"] = len(denom_df)
                             row_res[f"{c_name}_num"] = np.nan
                     else:
-                        num_df = safe_query(denom_df, row['Numerator_Logic'])
+                        try:
+                            num_df = run_query(denom_df, row['Numerator_Logic'], row, "numerator", sub_i)
+                        except _QueryFailed:
+                            # The denominator is still known.
+                            row_res[c_name] = np.nan
+                            if settings['show_counts']:
+                                row_res[f"{c_name}_denom"] = len(denom_df)
+                                row_res[f"{c_name}_num"] = np.nan
+                            continue
                         ratio = len(num_df)/len(denom_df)
                         if row.get('Scale_To_Pct', True):
                             row_res[c_name] = round(ratio * 100, 2)
@@ -1673,8 +1735,12 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                         if settings['show_counts']:
                             row_res[f"{c_name}_denom"] = len(denom_df)
                             row_res[f"{c_name}_num"] = len(num_df)
+                except _QueryFailed:
+                    row_res[c_name] = np.nan  # recorded in outcomes
                 except (pd.errors.UndefinedVariableError, ValueError, SyntaxError):
-                    row_res[c_name] = np.nan  # Warning already shown by safe_query
+                    row_res[c_name] = np.nan
+                except MemoryError:
+                    raise  # a run-level failure, never a blank result
                 except Exception as e:
                     row_res[c_name] = np.nan
                     st.warning(f"⚠️ Unexpected error computing '{c_name}' for '{sub_id}': {type(e).__name__}: {e}")
@@ -1689,23 +1755,42 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
         st.info(
             f"ℹ️ Outlier rejection was skipped for {', '.join(names)}: column `{col}` "
             f"contains text, so all trials with a value were counted.")
+    outcomes.resolve_applicability(df, AnalysisUnits(df, group_col))
 
     return pd.DataFrame(results)
 
 # stlite: restart the entire RT/Error call on any speculative error. This
 # preserves original name disambiguation, partial counts and per-person warnings.
-def analyze_data_blocks_steps(df, blocks, group_col, keep_cols, settings,
-                             mode="RT", name_col='file_name'):
+def analyze_blocks_steps(df, blocks, group_col, keep_cols, settings, mode="RT", name_col='file_name',
+                         selection_cache=None):
+    """(results, outcomes): the whole-frame calculation, or the per-participant
+    one if it can't be used. Outcomes come only from the calculation that
+    finished, so a speculative error never reaches the report."""
     st.session_state.pop(f"_trial_funnel_{mode}", None)  # set by the whole-frame path only
     try:
+        outcomes = FilterOutcomes(mode)
         result = yield from analyze_vectorised_steps(
-            globals(), df, blocks, group_col, keep_cols, settings, mode, name_col)
+            globals(), df, blocks, group_col, keep_cols, settings, mode, name_col,
+            outcomes=outcomes, selection_cache=selection_cache)
         st.session_state._diag_analysis_path = 'whole-frame'
-        return result
+    except MemoryError:
+        raise  # out of memory: the run fails; no retry, no blank results
     except Exception:
         st.session_state._diag_analysis_path = 'compatibility fallback'
-        return (yield from analyze_legacy_steps(
-            df, blocks, group_col, keep_cols, settings, mode, name_col))
+        st.session_state.pop(f"_trial_funnel_{mode}", None)
+        outcomes = FilterOutcomes(mode)
+        result = yield from analyze_legacy_steps(
+            df, blocks, group_col, keep_cols, settings, mode, name_col, outcomes=outcomes)
+    return result, outcomes
+
+
+def analyze_data_blocks_steps(df, blocks, group_col, keep_cols, settings,
+                             mode="RT", name_col='file_name'):
+    """Results only (outcomes in st.session_state['_filter_outcomes_<mode>'])."""
+    result, outcomes = yield from analyze_blocks_steps(
+        df, blocks, group_col, keep_cols, settings, mode, name_col)
+    st.session_state[f"_filter_outcomes_{mode}"] = outcomes
+    return result
 
 
 def analyze_data_blocks(df, blocks, group_col, keep_cols, settings,
@@ -1801,6 +1886,32 @@ def retain_column_options(key, options, *, multiple=False):
     return list(dict.fromkeys([*options, *selected]))
 
 
+def exclusive_none(key):
+    """On change of a Define Conditions selection: (None) (all trials as one
+    condition) and grouping columns exclude each other. The newly added choice
+    wins, found by comparing with the selection shown before the change:
+    adding (None) alone keeps only (None); adding columns (also with Select
+    all) drops (None)."""
+    values = st.session_state.get(key) or []
+    if "(None)" not in values or len(values) < 2:
+        return
+    before = st.session_state.get('_condition_selections', {}).get(key)
+    added = [v for v in values if v not in before] if before is not None else values[-1:]
+    st.session_state[key] = ["(None)"] if added == ["(None)"] else [v for v in values if v != "(None)"]
+
+
+def condition_options(key, columns):
+    """Options for a Define Conditions selection. A saved selection holding
+    both (None) and columns (e.g. from an older settings file) is shown as
+    (None), which is how it was always calculated."""
+    values = st.session_state.get(key)
+    if isinstance(values, list) and "(None)" in values and len(values) > 1:
+        st.session_state[key] = ["(None)"]
+    # The selection as shown, for exclusive_none() to compare with.
+    st.session_state.setdefault('_condition_selections', {})[key] = list(st.session_state.get(key) or [])
+    return retain_column_options(key, ["(None)"] + columns, multiple=True)
+
+
 def missing_selected_columns(selected, available):
     return list(dict.fromkeys(col for col in selected if col and col not in available))
 
@@ -1818,29 +1929,245 @@ def unavailable_column_message(block, missing):
     return f"{block} is waiting for {', '.join(repr(col) for col in missing)}."
 
 
+class _NoConditions(Exception):
+    """An active block yields no condition; args[0] is the block's issue."""
+
+
 def condition_build_issue(block, error):
+    if isinstance(error, _NoConditions):
+        return error.args[0]
+    if isinstance(error, MemoryError):
+        return (f"{block} could not list its conditions: Francis ran out of memory. Choose fewer grouping "
+                "columns or a smaller upload, or reload the page to free memory.")
+    if isinstance(error, _TooManyCandidates):
+        return (f"{block} would have to check {error.args[0]:,} value combinations one at a time, above the "
+                f"limit of {MAX_CANDIDATE_CHECKS:,}, because its trial filter doesn't give a plain true/false "
+                "value per trial (e.g. a text column of True and blanks). Write the filter as a comparison, "
+                "e.g. `keep == True`, or choose categorical grouping columns.")
     if isinstance(error, _TooManyConditions):
         return (f"{block} would create {error.args[0]:,} conditions, above the limit of "
                 f"{MAX_CONDITIONS_PER_BLOCK}. Choose categorical grouping columns or narrow the trial filter.")
     return f"{block} could not build its conditions: {type(error).__name__}: {error}"
 
 
-def apply_trial_filter(frame, expression, cache):
-    """Rows a valid trial filter keeps, or None when there is no usable filter.
+def md_code(text):
+    """Inline Markdown code that survives backticks inside the text."""
+    return f"`` {text} ``" if '`' in text else f"`{text}`"
 
-    Invalid or unsafe filters return None: the analysis reports those itself.
-    `cache` is a dict shared within one rerun, so each block's filter runs once
-    for the summary, the no-trials check and the condition list.
-    """
+
+def filter_expression_issue(block, expression):
+    """The only checks before the calculation: the filter is a Python
+    expression (column names in backticks allowed) and passes the safety
+    allowlist. Whether pandas can apply it is decided on the data."""
+    expression = expression.strip()
+    if not expression:
+        return None
+    try:
+        ast.parse(_without_backticks(expression), mode='eval')
+    except (SyntaxError, ValueError) as error:
+        reason = getattr(error, 'msg', None) or str(error)
+        return (f"The trial filter in {block} is not a valid expression ({reason}): {md_code(expression)}. "
+                "Check for unfinished comparisons, `=` instead of `==`, and unmatched brackets, "
+                "quotes or backticks.")
+    if _has_comment(_without_backticks(expression)):
+        return (f"The trial filter in {block} contains a comment: {md_code(expression)}. Comments (`#` and "
+                "what follows) aren't supported in filters; remove them. A `#` inside quoted text is fine.")
+    if not _check_expr_safety(expression):
+        return (f"The trial filter in {block} uses something Francis does not allow: {md_code(expression)}. "
+                "Only column names, numbers, text, comparisons, arithmetic and lists are allowed; "
+                "method calls (e.g. `.str.contains`) and attribute access are not.")
+    return None
+
+
+def unit_filter_cache(store, frame, group_col):
+    """Trial-filter selections per analysis unit for frame, kept in the
+    preprocessing cache entry (store) so they are reused across reruns until
+    the preprocessed data or the grouping changes."""
+    cache = store.get('unit_filters')
+    if cache is None or cache.get('__frame__') is not frame or cache.get('__group__') != group_col:
+        cache = store['unit_filters'] = {'__frame__': frame, '__group__': group_col, '__eligible__': {}}
+    return cache
+
+
+def filter_units(cache):
+    if '__units__' not in cache:
+        cache['__units__'] = AnalysisUnits(cache['__frame__'], cache['__group__'])
+    return cache['__units__']
+
+
+def eligible_mask(cache, rt_col):
+    """Rows with a numeric RT (kept by "Exclude trials with no response"), or None."""
+    frame = cache['__frame__']
+    if not rt_col or rt_col not in frame.columns:
+        return None
+    if rt_col not in cache['__eligible__']:
+        cache['__eligible__'][rt_col] = pd.to_numeric(frame[rt_col], errors='coerce').notna().to_numpy()
+    return cache['__eligible__'][rt_col]
+
+
+def block_selection(cache, expression, rt_col=''):
+    """A block's trial filter evaluated on each unit's own trials, as the
+    calculation evaluates it (after excluding no-response trials when rt_col
+    is given), or None when there is no filter to apply. Unreadable or
+    disallowed filters are reported by filter_expression_issue instead."""
     expression = expression.strip()
     if not expression or not _check_expr_safety(expression):
         return None
-    if expression not in cache:
-        try:
-            cache[expression] = frame.query(expression, local_dict={}, global_dict={})
-        except Exception:
-            cache[expression] = None
-    return cache[expression]
+    eligible = eligible_mask(cache, rt_col)
+    try:
+        return finish_steps(select_units_steps(
+            cache['__frame__'], filter_units(cache), expression, is_safe=_check_expr_safety, base=eligible,
+            cache=cache, key=None if eligible is None else ('eligible', rt_col)))
+    except MemoryError:
+        return OUT_OF_MEMORY_SELECTION   # reported as the block's issue, never cached
+
+
+# block_selection() result when applying the filter ran out of memory.
+OUT_OF_MEMORY_SELECTION = object()
+
+
+def units_with_trials(cache, rt_col=''):
+    """Units that have trials for the filter to work on."""
+    units = filter_units(cache)
+    eligible = eligible_mask(cache, rt_col)
+    return units.count(np.ones(units.n_rows, dtype=bool) if eligible is None else eligible) > 0
+
+
+def plural(n, word):
+    return f"{n:,} {word}" + ("" if n == 1 else "s")
+
+
+def unit_list(units, indices, limit=5):
+    names = [unit_name(units.ids[i]) for i in indices[:limit]]
+    more = f" and {len(indices) - limit:,} more" if len(indices) > limit else ""
+    return ", ".join(names) + more
+
+
+def first_errors(errors, indices):
+    """pandas' error for the first unit, noting when units differ."""
+    texts = list(dict.fromkeys(errors[i] for i in indices if i in errors))
+    if not texts:
+        return ""
+    return texts[0] + (f" (and {len(texts) - 1} other error{'s' if len(texts) > 2 else ''})"
+                       if len(texts) > 1 else "")
+
+
+def selection_issue(block, expression, selection, cache, unit, rt_col='', *, grouped=True, errors=False,
+                    text=True):
+    """(issue, note) for a block's trial filter from its per-unit selection.
+
+    issue blocks Preview and Run: the filter can't be applied to any unit
+    with trials, or it selects no trials anywhere (for a grouped block also
+    when the only alternative is failure: no condition could be listed).
+    note does not block: the filter can't be applied to some units, whose
+    results will be blank, or no unit has trials left for it."""
+    if selection is OUT_OF_MEMORY_SELECTION:
+        return condition_build_issue(block, MemoryError()), None
+    units = filter_units(cache)
+    with_rows = units_with_trials(cache, rt_col)
+    failed = np.flatnonzero((selection.status == FAILED) & with_rows)
+    n_rows = int(with_rows.sum())
+    if not n_rows:
+        # Nothing to apply the filter to: no data, not a filter problem.
+        if rt_col:
+            return None, (f"Excluding trials with no response (via `{rt_col}`) leaves no trials in {block}, "
+                          "so its results will be blank.")
+        return None, None
+    if len(failed) == n_rows:
+        return all_failed_issue(block, expression, selection.errors, failed, n_rows, unit), None
+    found_some = ((selection.status == SELECTED) | (selection.status == UNDECIDED)) & with_rows
+    if not found_some.any() and (grouped or not len(failed)):
+        issue = no_trials_issue(block, expression, errors=errors, text=text)
+        if len(failed):
+            issue += (f" It also can't be applied to {plural(len(failed), unit)} "
+                      f"({unit_list(units, failed)}): {first_errors(selection.errors, failed)}.")
+        return issue, None
+    if len(failed):
+        return None, (f"The trial filter in {block} can't be applied to the trials of "
+                      f"{len(failed):,} of {n_rows:,} {unit}s ({unit_list(units, failed)}): "
+                      f"{first_errors(selection.errors, failed)}. Their results for this block will be "
+                      f"blank; the other {unit}s' results are calculated as usual.")
+    return None, None
+
+
+def all_failed_issue(block, expression, errors, failed, n_rows, unit):
+    return (f"The trial filter in {block} can't be applied to the trials of any {unit} "
+            f"({len(failed):,} of {n_rows:,}), so the block would have no results: "
+            f"{first_errors(errors, failed)}. Check the column names and values in the filter "
+            f"({md_code(expression)}).")
+
+
+def empty_block_issue(block, expression, selection, fully_failed, cache, unit, group_cols, rt_col='', *,
+                      errors=False, text=True):
+    """The issue for an active grouped block that yields no condition: it
+    must never drop out of the export silently."""
+    columns = ", ".join(f"`{c}`" for c in group_cols)
+    if not expression or selection is None:
+        return (f"{block} has no conditions: no trial has a value in every grouping column ({columns}), "
+                "so the block would have no results.")
+    with_rows = units_with_trials(cache, rt_col)
+    failed = [i for i in sorted(fully_failed) if with_rows[i]]
+    if failed and len(failed) == int(with_rows.sum()):
+        return all_failed_issue(block, expression, selection.errors, failed, len(failed), unit)
+    if selection.mask.any():
+        issue = (f"The trial filter in {block} ({md_code(expression)}) keeps some trials, but none of them "
+                 f"has a value in every grouping column ({columns}), so the block has no conditions.")
+    else:
+        issue = no_trials_issue(block, expression, errors=errors, text=text)
+    if failed:
+        units = filter_units(cache)
+        issue += (f" It also can't be applied to {plural(len(failed), unit)} ({unit_list(units, failed)}): "
+                  f"{first_errors(selection.errors, failed)}.")
+    return issue
+
+
+def filtered_condition_values(cache, group_cols, expression, selection, rt_col=''):
+    """(combinations, failed, fully_failed): grouping-value combinations among
+    the trials the filter keeps, unit by unit; units it could not be applied to
+    for some or all candidate conditions (index -> error, for the report); and
+    the units for which it failed entirely.
+
+    A unit whose filter result is not a plain true/false column decides each
+    candidate condition with the condition's full query."""
+    frame = cache['__frame__']
+    units = filter_units(cache)
+    eligible = eligible_mask(cache, rt_col)
+    with_rows = units_with_trials(cache, rt_col)
+    parts = [frame.loc[selection.mask, group_cols]]
+    failed = {i: selection.errors[i] for i in np.flatnonzero((selection.status == FAILED) & with_rows)}
+    fully_failed = set(failed)
+    undecided = [(i, unit_frame(frame, units.positions(i, eligible)))
+                 for i in np.flatnonzero(selection.status == UNDECIDED)]
+    undecided = [(i, sub, sub[group_cols].dropna().drop_duplicates()) for i, sub in undecided]
+    checks = sum(len(candidates) for _, _, candidates in undecided)
+    if checks > MAX_CANDIDATE_CHECKS:
+        raise _TooManyCandidates(checks)
+    for i, sub, candidates in undecided:
+        found, errors = [], []
+        for _, values in candidates.iterrows():
+            logic = " and ".join(f"`{col}` == {fmt_query_value(values[col])}" for col in group_cols)
+            try:
+                if len(query_unit(sub, f"({logic}) and ({expression})", _check_expr_safety)):
+                    found.append(values)
+            except MemoryError:
+                raise
+            except Exception as error:
+                errors.append(error_text(error))
+        if found:
+            parts.append(pd.DataFrame(found)[group_cols])
+        if errors:
+            failed[i] = errors[0]
+            if not found and len(errors) == len(candidates):
+                fully_failed.add(i)
+    return pd.concat(parts).drop_duplicates(), failed, fully_failed
+
+
+def discovery_note(block_num, expression, user_filter, failed, cache):
+    """Units whose trials the filter could not be applied to while listing a
+    block's conditions; carried into the run's outcomes and report."""
+    units = filter_units(cache)
+    return {'block': block_num, 'expression': expression, 'filter': user_filter,
+            'units': [(units.ids[i], error) for i, error in failed.items()]}
 
 
 # Extra columns a condition can add to the results (with "Include trial counts
@@ -1867,22 +2194,47 @@ def allocate_output_name(names, base, detail_suffixes):
     return chosen
 
 
-def eligible_proportion_rows(frame, rt_col, cache):
-    """Rows a Proportions block applies its trial filter to, and a cache for
-    them: with "Exclude trials with no response", trials without a numeric RT
-    are removed first (as in the calculation), so a filter is judged on the
-    remaining trials only."""
-    if not rt_col or rt_col not in frame.columns:
-        return frame, cache
-    key = ('eligible rows', rt_col)
-    if key not in cache:
-        cache[key] = (frame[pd.to_numeric(frame[rt_col], errors='coerce').notna()], {})
-    return cache[key]
+# The sidebar's grouping choice. The stored values are those of saved settings
+# files; only the labels changed.
+GROUPING_LABELS = {"File Name (1 file = 1 row)": "Uploaded file",
+                   "Participant ID (Merge files)": "Participant (files with the same ID combined)"}
 
 
-def filter_matches_no_trials(frame, expression, cache):
-    kept = apply_trial_filter(frame, expression, cache)
-    return kept is not None and kept.empty
+def effective_grouping_label(group_method, part_col):
+    """What a results row is, as calculated: Participant without an ID column
+    falls back to one row per file."""
+    if group_method.startswith("Participant") and (not part_col or part_col == "(None)"):
+        return "Uploaded file (Participant was chosen, but no participant ID column is selected)"
+    return GROUPING_LABELS.get(group_method, group_method)
+
+
+def grouping_notes(frame, name_col, part_col, by_file):
+    """(warnings, notes) on how files and participant IDs pair up, shown only
+    where the grouping choice changes the rows: several files for one ID, or
+    several IDs in one file."""
+    if not part_col or part_col == "(None)" or part_col == name_col or part_col not in frame.columns:
+        return [], []
+    pairs = frame[[name_col, part_col]].dropna().drop_duplicates()
+    files_per_id = pairs.groupby(part_col)[name_col].nunique()
+    ids_per_file = pairs.groupby(name_col)[part_col].nunique()
+    warnings, notes = [], []
+    shared = ids_per_file[ids_per_file > 1]
+    if by_file and len(shared):
+        example = shared.idxmax()
+        warnings.append(
+            f"{plural(len(shared), 'file')} {'contains' if len(shared) == 1 else 'contain'} more than one "
+            f"participant ID (e.g. `{example}`: {int(shared.max()):,} IDs). With one row per uploaded file, "
+            f"everyone in such a file shares one row. Choose *Participant* for one row per person.")
+    several = files_per_id[files_per_id > 1]
+    if len(several):
+        example = several.idxmax()
+        who = (f"{plural(len(several), 'participant')} {'has' if len(several) == 1 else 'have'} more than one "
+               f"file (e.g. participant {unit_name(example)}: {int(several.max()):,} files)")
+        notes.append(f"{who}. They get one row per file; choose *Participant* to combine each person's files."
+                     if by_file else
+                     f"{who}. Each person's files are combined into one row. If different people share an ID, "
+                     "choose *Uploaded file*.")
+    return warnings, notes
 
 
 # --- TRIAL SUMMARIES ---
@@ -1912,14 +2264,15 @@ def share_range(removed, total, unit, units):
     return f"{low:.1f}–{high:.1f}% (highest: {unit} {unit_name(worst)})"
 
 
-def filter_summary(frame, expression, cache, unit_col, group_cols, unit, rt_col='', error_expr=''):
+def filter_summary(cache, expression, group_cols, unit, rt_col='', error_expr=''):
     """One line on what a block's trial selection removes, or None.
 
     Steps run in order: excluding error trials (error_expr), then the trial
-    filter (expression). Counts the trials the block can use, as the analysis
-    does: rows with a unit and values in every grouping column, after
-    excluding no-response trials for error-rate blocks (rt_col). Removing
-    everything is reported by the no-trials warning instead.
+    filter (expression), each evaluated on every unit's own trials as in the
+    calculation. Counts the trials the block can use: rows with a unit and
+    values in every grouping column, after excluding no-response trials for
+    error-rate blocks (rt_col). Removing everything is reported by the
+    no-trials warning, and failures by the block's own warning, instead.
     """
     error_expr, expression = error_expr.strip(), expression.strip()
     stages = [(label, expr) for label, expr in (
@@ -1928,28 +2281,30 @@ def filter_summary(frame, expression, cache, unit_col, group_cols, unit, rt_col=
     ) if expr]
     if not stages:
         return None
-    columns = [unit_col] + [c for c in group_cols if c != "(None)" and "(None)" not in group_cols]
-    base = frame.dropna(subset=list(dict.fromkeys(columns)))
-    if rt_col and rt_col in base.columns:
-        base = base[pd.to_numeric(base[rt_col], errors='coerce').notna()]
-    if base.empty:
+    frame = cache['__frame__']
+    units = filter_units(cache)
+    base_mask = units.codes >= 0
+    factors = [c for c in group_cols if c != "(None)" and "(None)" not in group_cols]
+    if factors:
+        base_mask = base_mask & frame[factors].notna().all(axis=1).to_numpy()
+    eligible = eligible_mask(cache, rt_col)
+    if eligible is not None:
+        base_mask = base_mask & eligible
+    if not base_mask.any():
         return None
-    total = remaining = base.groupby(unit_col).size()
+    total = remaining = units.count(base_mask)
     steps = []  # (label, removed per unit, trials entering the step per unit)
     for label, expr in stages:
-        kept = apply_trial_filter(frame, expr, cache)
-        if kept is None:
+        selection = block_selection(cache, expr, rt_col)
+        if (selection is None or selection is OUT_OF_MEMORY_SELECTION
+                or ((selection.status == FAILED) | (selection.status == UNDECIDED)).any()):
             return None
-        if base.index.is_unique and kept.index.is_unique:
-            kept_base = base[base.index.isin(kept.index)]
-        else:
-            kept_base = base.query(expr, local_dict={}, global_dict={})
-        kept_n = kept_base.groupby(unit_col).size().reindex(total.index, fill_value=0)
+        kept_n = units.count(base_mask & selection.mask)
         steps.append((label, remaining - kept_n, remaining))
         remaining = kept_n
     if int(remaining.sum()) == 0:
         return None
-    units = list(total.index)
+    units = units.ids
     sentences, spreads = [], []
     for i, (label, removed, entering) in enumerate(steps):
         n_removed, n_entering = int(removed.sum()), int(entering.sum())
@@ -1963,7 +2318,7 @@ def filter_summary(frame, expression, cache, unit_col, group_cols, unit, rt_col=
         else:
             sentences.append(f"The trial filter removes {n_removed:,} of {n_entering:,} trials {share}."
                              if n_removed else f"The trial filter keeps all {n_entering:,} trials.")
-        spread = share_range(removed.to_numpy(), entering.to_numpy(), unit, units) if n_removed else None
+        spread = share_range(removed, entering, unit, units) if n_removed else None
         if spread:
             spreads.append(f"{label} {spread}" if len(steps) > 1 else spread)
     text = " ".join(sentences)
@@ -2006,12 +2361,165 @@ def funnel_summary(funnel, mode, unit, show_counts, label=None):
         text = f"**{kind} {block}:** " + " → ".join(chain) + f" → **{int(end.sum()):,} {end_label}**."
         if spreads:
             text += f"  \nRemoved per {unit}: " + "; ".join(spreads) + "."
+        if fb.get("left_out"):
+            text += (f"  \nLeaves out {plural(fb['left_out'], unit)} whose trial filter could not be "
+                     "applied (their results are blank).")
         texts.append(text)
     if texts:
         texts.append("Details per " + unit + " and condition: "
                      + ("see the count columns in the results." if show_counts else
                         "tick *Include trial counts and outlier limits* in the sidebar."))
     return "\n\n".join(texts)
+
+
+# --- FILTER OUTCOMES ---
+# The calculation reports, per condition, unit and stage, whether each filter
+# query selected trials, selected none, was skipped or failed. A condition whose
+# required query failed for every participant/file that had its trials stops a
+# new ZIP; other failures leave the affected cells blank and are listed.
+def filter_label(item):
+    """The filter as the user set it: their text and Exclude error trials."""
+    if item['stage'] in ('numerator', 'pre-filter count') or item['stage'] == 'condition list' and not item['filter']:
+        return md_code(item['expression'])
+    parts = []
+    if item.get('errors_filter'):
+        parts.append(f"Exclude error trials ({md_code(item['errors_filter'])})")
+    if item['filter']:
+        parts.append(md_code(item['filter']))
+    return " and ".join(parts) or md_code(item['expression'])
+
+
+def where_label(item):
+    return f"{item['tab']} block {item['block']}" if item.get('block') else str(item['tab'])
+
+
+def name_list(names, limit=5):
+    shown = ", ".join(f"`{n}`" for n in names[:limit])
+    return shown + (f" and {len(names) - limit:,} more" if len(names) > limit else "")
+
+
+def unit_names(units, limit=5):
+    names = [unit_name(u) for u in units[:limit]]
+    return ", ".join(names) + (f" and {len(units) - limit:,} more" if len(units) > limit else "")
+
+
+def outcome_messages(outcomes_list, unit):
+    """(blocking, partial) message lines from the calculation's outcomes."""
+    blocking, groups = [], {}
+    for outcomes in outcomes_list:
+        for item in outcomes.blocking():
+            key = (where_label(item), item['stage'], filter_label(item), item['units'][0][1], item['n_reached'])
+            groups.setdefault(key, []).append(item)
+    for (where, stage, label, error, n), items in groups.items():
+        blocking.append(f"**{where}** – {name_list([i['condition'] for i in items])}: the {STAGE_LABELS[stage]} "
+                        f"{label} can't be applied for any {unit} with these trials "
+                        f"({n:,} of {n:,}): {error}")
+    partial, groups = [], {}
+    for outcomes in outcomes_list:
+        for item in outcomes.failures():
+            key = (where_label(item), item['stage'], filter_label(item))
+            group = groups.setdefault(key, {'conditions': [], 'units': {}, 'no_trials': True})
+            group['conditions'].append(item['condition'])
+            group['no_trials'] &= item['n_reached'] == 0
+            for name, error in item['units']:
+                group['units'].setdefault(name, error)
+        listed = {}
+        for (where, _, _), group in groups.items():
+            listed.setdefault(where, set()).update(group['units'])
+        for note in outcomes.discovery:
+            where = f"{outcomes.tab} block {note['block']}"
+            missing = {u: e for u, e in note['units'] if u not in listed.get(where, set())}
+            if missing:
+                item = {'stage': 'condition list', 'filter': note['filter'], 'expression': note['expression']}
+                key = (where, 'condition list', filter_label(item))
+                group = groups.setdefault(key, {'conditions': [], 'units': {}, 'no_trials': False})
+                group['units'].update(missing)
+    for (where, stage, label), group in groups.items():
+        names = list(group['units'])
+        errors = list(dict.fromkeys(group['units'].values()))
+        error = errors[0] + (f" (and {len(errors) - 1} other error{'s' if len(errors) > 2 else ''})"
+                             if len(errors) > 1 else "")
+        who = f"{plural(len(names), unit)} ({unit_names(names)})"
+        if stage == 'pre-filter count':
+            partial.append(f"**{where}** – the {STAGE_LABELS[stage]} {label} can't be calculated for {who} "
+                           f"in {name_list(group['conditions'])}, so that count column is blank; the results "
+                           f"themselves are unaffected: {error}")
+        elif stage == 'condition list':
+            partial.append(f"**{where}** – while listing conditions, the trial filter {label} can't be applied "
+                           f"to the trials of {who} for some or all conditions, so those results are missing: "
+                           f"{error}")
+        elif group['no_trials']:
+            partial.append(f"**{where}** – {name_list(group['conditions'])} have no eligible trials; the "
+                           f"{STAGE_LABELS[stage]} {label} also failed for {who}: {error}")
+        else:
+            partial.append(f"**{where}** – the {STAGE_LABELS[stage]} {label} can't be applied for {who} in "
+                           f"{plural(len(group['conditions']), 'condition')} ({name_list(group['conditions'])}); "
+                           f"those results are blank: {error}")
+    return blocking, partial
+
+
+def failed_evaluations_section(outcomes_list, unit):
+    """Markdown for settings_report.md: every failed filter query of the run."""
+    lines = []
+    for outcomes in outcomes_list:
+        items = outcomes.failures()
+        notes = outcomes.discovery
+        if not items and not notes:
+            continue
+        by_block = {}
+        for item in items:
+            by_block.setdefault(where_label(item), []).append(item)
+        for note in notes:
+            by_block.setdefault(f"{outcomes.tab} block {note['block']}", [])
+        for where, block_items in by_block.items():
+            lines.append(f"### {where}")
+            for note in notes:
+                if f"{outcomes.tab} block {note['block']}" == where and note['units']:
+                    item = {'stage': 'condition list', 'filter': note['filter'], 'expression': note['expression']}
+                    lines.append(f"- Listing conditions – trial filter {filter_label(item)} could not be applied "
+                                 f"for {plural(len(note['units']), unit)}:")
+                    lines.extend(f"  - {unit_name(u)} — {e}" for u, e in note['units'])
+            for item in block_items:
+                effective = item['expression']
+                applied = (f" (applied as {md_code(effective)})"
+                           if effective and filter_label(item) != md_code(effective) else "")
+                lines.append(f"- `{item['condition']}` – {STAGE_LABELS[item['stage']]} {filter_label(item)}"
+                             f"{applied}: failed for {item['n_failed']:,} {unit}(s); "
+                             f"{item['n_reached']:,} {unit}(s) had trials for this step")
+                lines.extend(f"  - {unit_name(u)} — {e}" for u, e in item['units'])
+    if not lines:
+        return []
+    return ["A filter query could not be applied to the trials of the " + unit + "s below (pandas' error is "
+            "given). Where the trial filter, the filter for Global outlier bounds, the denominator or the "
+            "numerator failed, that result is blank; where only the condition count before the filter failed, "
+            "that count column is blank and the result is kept. All other results were calculated as usual. "
+            "Count columns for a failed step are blank, never zero.", ""] + lines
+
+
+OUT_OF_MEMORY = ("Francis ran out of memory while calculating. Choose fewer conditions or a smaller "
+                 "upload, or reload the page to free memory.")
+
+
+def record_failed_attempt(signature, reason):
+    """Remember a Run that prepared no new ZIP, so the previous ZIP (if any)
+    is labelled as previous until settings or data change."""
+    when = datetime.datetime.now().strftime("%H:%M:%S")
+    st.session_state._export_attempt = {
+        'signature': signature, 'time': when,
+        'message': f"**No new ZIP was prepared** (run at {when}). {reason}"}
+
+
+def show_outcomes(outcomes_list, unit, container=st):
+    """Preview: blocking failures as an error, others as a warning."""
+    blocking, partial = outcome_messages(outcomes_list, unit)
+    if blocking:
+        container.error("**Run Analysis can't prepare a new ZIP until this is fixed.** A filter can't be "
+                        "applied to any participant or file with the trials it needs:\n\n"
+                        + "\n".join(f"- {line}" for line in blocking))
+    if partial:
+        container.warning("Some results are blank because a filter can't be applied to some trials:\n\n"
+                          + "\n".join(f"- {line}" for line in partial))
+    return blocking
 
 
 def no_trials_issue(block, expression, *, errors=False, text=True):
@@ -2648,8 +3156,10 @@ def preprocess_cached(df_row_filtered, loop_cols_to_filter, actual_group_col,
                 }
                 try:
                     current_df = apply_conditional_column(current_df, cfg, warn=messages.append)
+                except RecodeRuleError as error:
+                    recode_errors[b_id] = ("rule", str(error))
                 except ValueError as error:
-                    recode_errors[b_id] = str(error)
+                    recode_errors[b_id] = ("number", str(error))
                 else:
                     preprocessing_report.append(cfg)
 
@@ -2922,6 +3432,15 @@ def _inject_sticky_tabs():
         w._fgGhost.parentNode.removeChild(w._fgGhost);
     if (w._fgShield && w._fgShield.parentNode)
         w._fgShield.parentNode.removeChild(w._fgShield);
+    ['_fgEdgeLeft', '_fgEdgeRight'].forEach(function (name) {{
+        if (w[name] && w[name].parentNode) w[name].parentNode.removeChild(w[name]);
+        w[name] = null;
+    }});
+    if (w._fgBarScrollEl && w._fgBarScrollListener)
+        w._fgBarScrollEl.removeEventListener('scroll', w._fgBarScrollListener);
+    w._fgBarScrollEl = null;
+    if (w._fgBarObserver) w._fgBarObserver.disconnect();
+    if (w._fgWindowResize) w.removeEventListener('resize', w._fgWindowResize);
     var prevBar = d.querySelector(SEL_BAR);
     if (prevBar) prevBar.removeAttribute('style');
 
@@ -3178,6 +3697,59 @@ def _inject_sticky_tabs():
         d.body.appendChild(shield);
         w._fgShield = shield;
 
+        // Overflow hints: when the window is too narrow for all tabs, the bar
+        // scrolls sideways, usually without a visible scrollbar. A fade at
+        // each edge with hidden tabs shows that it continues. Fixed elements
+        // on the page, placed over the bar's edges, so they follow it whether
+        // it is pinned or not; clicks pass through to the tabs underneath.
+        function makeEdge(side) {{
+            var edge = d.createElement('div');
+            edge.className = 'fg-tab-edge fg-tab-edge-' + side;
+            edge.setAttribute('aria-hidden', 'true');
+            edge.style.cssText = 'position:fixed;display:none;z-index:10000;pointer-events:none;width:72px';
+            d.body.appendChild(edge);
+            return edge;
+        }}
+        var edgeLeft = makeEdge('left'), edgeRight = makeEdge('right');
+        w._fgEdgeLeft = edgeLeft;
+        w._fgEdgeRight = edgeRight;
+
+        function updateEdges(liveBar, colours) {{
+            colours = colours || pageColours();
+            if (liveBar !== w._fgBarScrollEl) {{
+                // React may replace the bar: follow its sideways scrolling.
+                if (w._fgBarScrollEl) w._fgBarScrollEl.removeEventListener('scroll', w._fgBarScrollListener);
+                w._fgBarScrollListener = function () {{ updateEdges(liveBar); }};
+                liveBar.addEventListener('scroll', w._fgBarScrollListener, {{ passive: true }});
+                w._fgBarScrollEl = liveBar;
+                if (w._fgBarObserver) {{ w._fgBarObserver.disconnect(); w._fgBarObserver.observe(liveBar); }}
+            }}
+            var r = liveBar.getBoundingClientRect();
+            var hidden = liveBar.scrollWidth - liveBar.clientWidth;
+            var showLeft = hidden > 1 && liveBar.scrollLeft > 1;
+            var showRight = hidden > 1 && liveBar.scrollLeft < hidden - 1;
+            [[edgeLeft, showLeft, 'left'], [edgeRight, showRight, 'right']].forEach(function (item) {{
+                var edge = item[0], side = item[2];
+                if (!item[1] || r.width === 0) {{ edge.style.display = 'none'; return; }}
+                edge.style.display = 'block';
+                edge.style.top = r.top + 'px';
+                edge.style.height = Math.max(0, r.height - 1) + 'px';   // keep the baseline visible
+                edge.style.left = (side === 'right' ? r.right - 72 : r.left) + 'px';
+                edge.style.background = 'linear-gradient(to ' + (side === 'right' ? 'left' : 'right') +
+                    ', ' + colours.bg + ' 15%, transparent)';
+            }});
+        }}
+        w._fgBarObserver = new w.ResizeObserver(function () {{
+            var liveBar = d.querySelector(SEL_BAR);
+            if (liveBar) updateEdges(liveBar);
+        }});
+        w._fgBarObserver.observe(bar);
+        w._fgWindowResize = function () {{
+            var liveBar = d.querySelector(SEL_BAR);
+            if (liveBar) updateEdges(liveBar);
+        }};
+        w.addEventListener('resize', w._fgWindowResize);
+
         function onScroll() {{
             // Always re-query the live bar — React may have replaced the element
             var liveBar = d.querySelector(SEL_BAR);
@@ -3215,6 +3787,7 @@ def _inject_sticky_tabs():
                 shield.style.height = '0';
                 liveBar.removeAttribute('style');
             }}
+            updateEdges(liveBar, colours);
         }}
         w._fgListener = onScroll;
         scrollEl.addEventListener('scroll', onScroll, {{ passive: true }});
@@ -3505,14 +4078,22 @@ with st.sidebar:
             
             rad_key = "glob_group_method"
             group_method = st.radio(
-                "Group Data By:", 
-                ["File Name (1 file = 1 row)", "Participant ID (Merge files)"],
+                "One results row per:",
+                list(GROUPING_LABELS),
+                format_func=GROUPING_LABELS.get,
                 key=rad_key,
-                help="Determines how data is merged.\n- File Name: Safest. Prevents merging different people with same ID.\n- Participant ID: Merges all files with same ID into a single row (pools trials). Useful for multi-session studies where you want one average per participant."
+                help="With one file per participant (usual for PsychoPy), both give one row per participant.\n"
+                     "- Uploaded file: each file is analysed on its own. Safest: two people who share an ID "
+                     "stay separate.\n"
+                     "- Participant: all files with the same participant ID are combined into one row "
+                     "(e.g. several sessions)."
             )
             
             if group_method.startswith("File Name"): actual_group_col = name_col
             else: actual_group_col = name_col if part_col_select == "(None)" else part_col_select
+            if group_method.startswith("Participant") and part_col_select == "(None)":
+                st.info("No participant ID column is selected, so each file stays its own row. Choose the "
+                        "Participant ID Column above to combine each person's files.")
 
             # Placeholder, filled after the preprocessing pipeline: warns when
             # rows have no value in the grouping column (every groupby in the
@@ -3754,7 +4335,9 @@ _pipeline = preprocess_cached(df_row_filtered, loop_cols_to_filter, actual_group
                               name_col, st.session_state.get('_last_parsed_sig', id(df_raw)),
                               raw_frame=df_raw)
 df_main_process = _pipeline['frame']
-_trial_filter_cache = {}  # expression -> filtered rows, for this rerun only
+# Trial filters evaluated per participant/file, reused across reruns until the
+# preprocessed data or the grouping changes.
+_unit_filter_cache = unit_filter_cache(_pipeline, df_main_process, actual_group_col)
 summary_unit = analysis_unit(actual_group_col, name_col)
 preprocessing_report = _pipeline['report']
 data_retention = _pipeline['retention']
@@ -3784,11 +4367,25 @@ corr_candidates = [c for c in all_cols if c.endswith('.corr') or c.endswith('_co
 # column is never NaN, so this only fires for participant-ID grouping.
 if slot_nan_ids is not None and actual_group_col in df_main_process.columns:
     _n_nan_ids = int(df_main_process[actual_group_col].isna().sum())
-    if _n_nan_ids:
-        slot_nan_ids.warning(
-            f"{_n_nan_ids} row(s) have no value in '{actual_group_col}' and will be "
-            f"excluded from all analyses (rows are grouped by this column)."
-        )
+    # How files and participant IDs pair up, where the grouping choice matters.
+    # Cached with the preprocessed data.
+    _grouping_key = (part_col_select, group_method)
+    if _pipeline.get('grouping_notes_key') != _grouping_key:
+        _pipeline['grouping_notes'] = grouping_notes(df_main_process, name_col, part_col_select,
+                                                     group_method.startswith("File Name"))
+        _pipeline['grouping_notes_key'] = _grouping_key
+    _grouping_warnings, _grouping_infos = _pipeline['grouping_notes']
+    if _n_nan_ids or _grouping_warnings or _grouping_infos:
+        with slot_nan_ids.container():
+            for _text in _grouping_warnings:
+                st.warning(_text)
+            if _n_nan_ids:
+                st.warning(
+                    f"{_n_nan_ids} row(s) have no value in '{actual_group_col}' and will be "
+                    f"excluded from all analyses (rows are grouped by this column)."
+                )
+            for _text in _grouping_infos:
+                st.info(_text)
 
 # Defined before the tabs because the analysis tabs consume it.
 cols_to_export = []
@@ -4000,8 +4597,12 @@ with tab_trans:
                          "calculations. A numeric filter like `score == 1` matches Number output. "
                          "For Text output, use `score == '1'`. In Number mode, blank outputs are missing values."
                 )
-                if error := _pipeline['recode_errors'].get(block_id):
-                    issue = f"Preprocessing block {idx + 1} has an invalid Number output. {error}"
+                if recode_error := _pipeline['recode_errors'].get(block_id):
+                    kind, error = recode_error
+                    issue = (f"Preprocessing block {idx + 1} has an invalid Number output. {error}"
+                             if kind == "number" else
+                             f"Preprocessing block {idx + 1} can't create its column. {error} "
+                             "The analysis waits until the rule is corrected.")
                     preprocessing_issues.append(issue)
                     st.warning(issue)
 
@@ -4243,12 +4844,14 @@ AVERAGES_SPEC = {
     'intro': "Mean or median of a column per condition, e.g. mean RT.",
     'block_label': "Averages block", 'busy': "Preparing averages preview…",
     'measures': ["Mean", "Median"], 'counts': False,
+    'rt_only': True,   # "Show only RT columns" starts ticked: averages are mostly RTs
 }
 SUMS_SPEC = {
     'prefix': 'sum', 'blocks': 'sum_blocks', 'title': "Sums",
     'intro': "Sum of a column per condition, e.g. points or questionnaire scores.",
     'block_label': "Sums block", 'busy': "Preparing sums preview…",
     'measures': ["Sum"], 'counts': False,
+    'rt_only': False,  # sums are mostly points or scores, not RTs
 }
 COUNTS_SPEC = {
     'prefix': 'count', 'blocks': 'count_blocks', 'title': "Counts",
@@ -4268,9 +4871,10 @@ def remove_summary_block(blocks_key, block_id):
         st.session_state[blocks_key].remove(block_id)
 
 
-def summary_block(spec, idx, block_id, name_tracker, configs, issues):
-    """Draw one analysis block; append its conditions to configs and any
-    problems to issues (both lists belong to the tab)."""
+def summary_block(spec, idx, block_id, name_tracker, configs, issues, notes):
+    """Draw one analysis block; append its conditions to configs, any
+    problems to issues and units its filter can't be applied to (while listing
+    conditions) to notes (all three lists belong to the tab)."""
     p = spec['prefix']
     blocks_key = spec['blocks']
     with st.expander(f"Analysis Block {idx + 1}", expanded=True):
@@ -4280,9 +4884,10 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues):
         grp_key = f"{p}_grp_{block_id}"
         group_cols = st.multiselect(
             "Select columns to split the summary measure into separate conditions",
-            retain_column_options(grp_key, ["(None)"] + all_cols, multiple=True),
-            key=grp_key,
-            help="Select '(None)' to compute a single summary across all data, without splitting by condition."
+            condition_options(grp_key, all_cols),
+            key=grp_key, on_change=exclusive_none, args=(grp_key,),
+            help="Select '(None)' to compute a single summary across all data, without splitting by condition. "
+                 "(None) and columns can't be combined: choosing one clears the other."
         )
         include_col_names = st.checkbox(
             "Include column names in output",
@@ -4310,7 +4915,7 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues):
             st.markdown('##### Select Dependent Variable')
             filt_key = f"{p}_filt_{block_id}"
             if filt_key not in st.session_state:
-                st.session_state[filt_key] = (len(rt_candidates) > 0)
+                st.session_state[filt_key] = spec['rt_only'] and len(rt_candidates) > 0
             filter_dv = st.checkbox(
                 "Show only RT columns (`.rt` / `_rt`)",
                 key=filt_key,
@@ -4383,9 +4988,9 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues):
         # What the analysis applies: identical to typing the error filter into the box.
         block_filt = combine_filters(error_filt, extra_filt)
         if (block_filt and not preprocessing_issues and group_cols
+                and not filter_expression_issue('', extra_filt)
                 and all(c in df_main_process.columns for c in group_cols if c != "(None)")):
-            _summary = filter_summary(df_main_process, extra_filt, _trial_filter_cache,
-                                      actual_group_col, group_cols, summary_unit,
+            _summary = filter_summary(_unit_filter_cache, extra_filt, group_cols, summary_unit,
                                       error_expr=error_filt)
             if _summary:
                 st.caption(_summary)
@@ -4502,12 +5107,13 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues):
             issue = unavailable_column_message(block_label, missing)
             issues.append(issue)
             st.warning(issue + " Restore the columns in preprocessing or change the selection.")
-        # A fresh Counts block (column (None), no filter) stays inactive; choosing
-        # a column or entering a filter starts it, so it can't be left out of
-        # the export without a warning.
-        elif group_cols or (dv_col and (not counts or dv_col != NO_DV)) or (counts and extra_filt):
+        # A fresh block stays inactive; choosing a column or entering a filter
+        # starts it (in every tab), so it can't be left out of the export
+        # without a warning.
+        elif group_cols or (dv_col and (not counts or dv_col != NO_DV)) or extra_filt:
             if not dv_col or not group_cols:
-                selection = "a dependent variable" if not dv_col else "grouping columns or (None)"
+                selection = ("a dependent variable and grouping columns or (None)" if not dv_col and not group_cols
+                             else "a dependent variable" if not dv_col else "grouping columns or (None)")
                 issue = f"{block_label} is incomplete. Select {selection}."
                 issues.append(issue)
                 st.warning(issue)
@@ -4516,11 +5122,18 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues):
                          f"column matching `{dv_col}`. Untick it or choose another dependent variable.")
                 issues.append(issue)
                 st.warning(issue)
-            elif not preprocessing_issues and filter_matches_no_trials(df_main_process, block_filt, _trial_filter_cache):
-                issue = no_trials_issue(block_label, block_filt, errors=bool(error_filt), text=bool(extra_filt))
-                issues.append(issue)
-                st.warning(issue)
+            elif expression_issue := filter_expression_issue(block_label, extra_filt):
+                issues.append(expression_issue)
+                st.warning(expression_issue)
+            elif not preprocessing_issues and (selection := block_selection(_unit_filter_cache, block_filt)) \
+                    and (selection_problem := selection_issue(
+                        block_label, block_filt, selection, _unit_filter_cache, summary_unit,
+                        grouped="(None)" not in group_cols, errors=bool(error_filt), text=bool(extra_filt)))[0]:
+                issues.append(selection_problem[0])
+                st.warning(selection_problem[0])
             elif not preprocessing_issues:
+                if block_filt and selection is not None and selection_problem[1]:
+                    st.warning(selection_problem[1])
                 # Build this block's configs atomically: collect into a local
                 # list and commit to the shared list only on success, so a
                 # mid-build failure can never leave a partial block in the
@@ -4555,15 +5168,16 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues):
                             "group_cols": [], "row_values": {}
                         })
                     else:
-                        # Apply filter first so the condition list reflects the filtered data.
-                        # Gate on _check_expr_safety so a dunder/import expression can't reach
-                        # df.query here (the analysis stage guards the same filter via
-                        # safe_query). Stay silent on failure — this preview re-runs on every
-                        # keystroke, so emitting a warning would spam and risk the tab flash.
-                        _kept = apply_trial_filter(df_main_process, block_filt, _trial_filter_cache)
-                        filtered_df = df_main_process if _kept is None else _kept
-
-                        combs = sort_combs(filtered_df[group_cols].drop_duplicates(), group_cols)
+                        # The conditions come from the trials the filter keeps, judged
+                        # on each participant's (or file's) own trials as in the
+                        # calculation. Without a filter, from all trials.
+                        if block_filt and selection is not None:
+                            values, discovery_failed, fully_failed = filtered_condition_values(
+                                _unit_filter_cache, group_cols, block_filt, selection)
+                        else:
+                            values, discovery_failed, fully_failed = (
+                                df_main_process[group_cols].drop_duplicates(), {}, set())
+                        combs = sort_combs(values, group_cols)
                         nan_mask = combs.isnull().any(axis=1)
                         nan_combs = combs[nan_mask]
                         combs = combs[~nan_mask]
@@ -4571,6 +5185,11 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues):
                         # Refuse before the per-condition work, not after.
                         if len(combs) > MAX_CONDITIONS_PER_BLOCK:
                             raise _TooManyConditions(len(combs))
+                        if combs.empty:
+                            raise _NoConditions(empty_block_issue(
+                                block_label, block_filt, selection if block_filt else None, fully_failed,
+                                _unit_filter_cache, summary_unit, group_cols,
+                                errors=bool(error_filt), text=bool(extra_filt)))
 
                         for col in group_cols:
                             if not nan_combs.empty and nan_combs[col].isnull().any():
@@ -4593,6 +5212,9 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues):
                             })
 
                     configs.extend(block_configs)
+                    if "(None)" not in group_cols and discovery_failed:
+                        notes.append(discovery_note(idx + 1, block_filt, extra_filt, discovery_failed,
+                                                    _unit_filter_cache))
                     if block_configs:
                         preview_df = pd.DataFrame(block_configs)[["Condition_Name", "Filter_Logic", "Dependent_Var"]]
                         st.dataframe(
@@ -4617,9 +5239,9 @@ async def summary_tab(spec, name_tracker):
     name_tracker is shared by all analysis tabs (see analysis_names)."""
     st.subheader(spec['title'])
     st.markdown(spec['intro'])  # body text: a caption is small and light grey
-    configs, issues = [], []
+    configs, issues, notes = [], [], []
     for idx, block_id in enumerate(st.session_state[spec['blocks']]):
-        summary_block(spec, idx, block_id, name_tracker, configs, issues)
+        summary_block(spec, idx, block_id, name_tracker, configs, issues, notes)
 
     st.button(" (+) Add New Analysis Block", key=f"{spec['prefix']}_add_btn",
               on_click=add_summary_block, args=(spec['blocks'],))
@@ -4629,16 +5251,32 @@ async def summary_tab(spec, name_tracker):
     clicked = st.button("▶ Preview Results", key=f"{spec['prefix']}_preview_btn", disabled=blocked)
     if clicked and not blocked and configs:
         # stlite: same fast/fallback calculation with Paco-style Cancel.
-        res_df = await run_with_progress(analyze_data_blocks_steps(
-            df_main_process, configs, actual_group_col, cols_to_export,
-            glob_settings, mode="RT", name_col=name_col), f"cancel_{spec['prefix']}_preview", cancel_analysis,
-            busy_message=spec['busy'])
-        st.dataframe(organize_final_columns(res_df, cols_to_export, [c['Condition_Name'] for c in configs]), width="stretch")
-        _funnel = st.session_state.get("_trial_funnel_RT")
-        if _funnel:
-            st.caption(funnel_summary(_funnel, "RT", summary_unit, glob_settings['show_counts'],
-                                      label=spec['block_label']))
-    return configs, issues
+        try:
+            res_df, outcomes = await run_with_progress(analyze_blocks_steps(
+                df_main_process, configs, actual_group_col, cols_to_export,
+                glob_settings, mode="RT", name_col=name_col, selection_cache=_unit_filter_cache),
+                f"cancel_{spec['prefix']}_preview", cancel_analysis, busy_message=spec['busy'])
+        except MemoryError:
+            st.error(OUT_OF_MEMORY)
+        else:
+            outcomes.tab = spec['title']
+            outcomes.add_discovery(notes)
+            show_preview(res_df, outcomes, configs, "RT", spec['block_label'])
+    return configs, issues, notes
+
+
+def show_preview(res_df, outcomes, configs, mode, block_label):
+    """The tab's results, the filter outcomes and the trial summary."""
+    blocking = outcome_messages([outcomes], summary_unit)[0]
+    names = [c['Condition_Name'] for c in configs]
+    failed_everywhere = {item['condition'] for item in outcomes.blocking()}
+    # A table in which every result failed would only show blanks.
+    if not failed_everywhere.issuperset(names):
+        st.dataframe(organize_final_columns(res_df, cols_to_export, names), width="stretch")
+    show_outcomes([outcomes], summary_unit)
+    _funnel = st.session_state.get(f"_trial_funnel_{mode}")
+    if _funnel and not blocking:
+        st.caption(funnel_summary(_funnel, mode, summary_unit, glob_settings['show_counts'], label=block_label))
 
 
 # Output names are unique across the whole analysis: the four tabs share one
@@ -4651,7 +5289,7 @@ analysis_names = {name: 1 for name in dict.fromkeys(
     [actual_group_col, name_col, *cols_to_export, *GLOBAL_COUNT_COLS])}
 
 with tab_rt:
-    rt_preview_configs, rt_issues = await summary_tab(AVERAGES_SPEC, analysis_names)
+    rt_preview_configs, rt_issues, rt_notes = await summary_tab(AVERAGES_SPEC, analysis_names)
 
 # --- TAB 3: ERROR ANALYSIS ---
 with tab_err:
@@ -4660,6 +5298,7 @@ with tab_err:
     err_preview_configs = []
     err_name_tracker = analysis_names
     err_issues = []
+    err_notes = []  # units the filter can't be applied to while listing conditions
 
     for idx, block_id in enumerate(st.session_state.err_blocks):
         with st.expander(f"Analysis Block {idx + 1}", expanded=True):
@@ -4669,9 +5308,10 @@ with tab_err:
             grp_key = f"err_grp_{block_id}"
             groups = st.multiselect(
                 "Select columns to split the error rate into separate conditions",
-                retain_column_options(grp_key, ["(None)"] + all_cols, multiple=True),
-                key=grp_key,
-                help="Select '(None)' to compute a single error rate across all data, without splitting by condition."
+                condition_options(grp_key, all_cols),
+                key=grp_key, on_change=exclusive_none, args=(grp_key,),
+                help="Select '(None)' to compute a single error rate across all data, without splitting by condition. "
+                 "(None) and columns can't be combined: choosing one clears the other."
             )
             include_col_names = st.checkbox(
                 "Include column names in output",
@@ -4766,20 +5406,14 @@ with tab_err:
             )
             extra_filt_err = extra_filt_err.strip().replace('\n', ' ')
 
-            def err_filter_rows():
-                """(rows, cache) this block's trial filter applies to: with "Exclude
-                trials with no response", the eligible trials, as in the calculation
-                (condition list, filter summary and no-trials check alike). Without
-                a filter nothing is copied."""
-                if not extra_filt_err:
-                    return df_main_process, _trial_filter_cache
-                return eligible_proportion_rows(df_main_process, available_rt_col, _trial_filter_cache)
-
+            # With "Exclude trials with no response", the filter applies to the
+            # trials with a response only, as in the calculation (condition list,
+            # filter summary and no-trials check alike).
             if (extra_filt_err and not preprocessing_issues and groups
+                    and not filter_expression_issue('', extra_filt_err)
                     and all(c in df_main_process.columns for c in groups if c != "(None)")):
-                _rows, _cache = err_filter_rows()
-                _summary = filter_summary(_rows, extra_filt_err, _cache, actual_group_col, groups,
-                                          summary_unit, available_rt_col)
+                _summary = filter_summary(_unit_filter_cache, extra_filt_err, groups, summary_unit,
+                                          available_rt_col)
                 if _summary:
                     st.caption(_summary)
 
@@ -4816,17 +5450,26 @@ with tab_err:
                 issue = unavailable_column_message(block_label, missing)
                 err_issues.append(issue)
                 st.warning(issue + " Restore the columns in preprocessing or change the selection.")
-            elif bool(groups) != bool(target_col):
-                selection = "an accuracy column" if not target_col else "grouping columns or (None)"
+            elif bool(groups) != bool(target_col) or (extra_filt_err and not groups):
+                # An entered filter also starts the block.
+                selection = ("grouping columns or (None) and an accuracy column" if not groups and not target_col
+                             else "an accuracy column" if not target_col else "grouping columns or (None)")
                 issue = f"{block_label} is incomplete. Select {selection}."
                 err_issues.append(issue)
                 st.warning(issue)
+            elif groups and target_col and (expression_issue := filter_expression_issue(block_label, extra_filt_err)):
+                err_issues.append(expression_issue)
+                st.warning(expression_issue)
             elif (groups and target_col and not preprocessing_issues
-                  and filter_matches_no_trials(err_filter_rows()[0], extra_filt_err, err_filter_rows()[1])):
-                issue = no_trials_issue(block_label, extra_filt_err)
-                err_issues.append(issue)
-                st.warning(issue)
+                  and (selection := block_selection(_unit_filter_cache, extra_filt_err, available_rt_col))
+                  and (selection_problem := selection_issue(block_label, extra_filt_err, selection,
+                                                            _unit_filter_cache, summary_unit, available_rt_col,
+                                                            grouped="(None)" not in groups))[0]):
+                err_issues.append(selection_problem[0])
+                st.warning(selection_problem[0])
             elif groups and target_col and not preprocessing_issues:
+                if extra_filt_err and selection is not None and selection_problem[1]:
+                    st.warning(selection_problem[1])
                 # Use the same atomic condition build as the RT tab.
                 block_configs = []
                 _tracker_backup = dict(err_name_tracker)
@@ -4843,11 +5486,19 @@ with tab_err:
                         # Apply the trial filter first so the condition list reflects
                         # the filtered data, as the RT tab does. Otherwise a value the
                         # filter excludes (e.g. cond != 'none') still becomes a
-                        # condition and yields an all-NaN output column. Same safety
-                        # gate and silent fallback as the RT preview.
-                        _kept = apply_trial_filter(err_filter_rows()[0], extra_filt_err, err_filter_rows()[1])
-                        filtered_df = df_main_process if _kept is None else _kept
-                        combs = sort_combs(filtered_df[groups].drop_duplicates(), groups)
+                        # condition and yields an all-NaN output column. Judged on each
+                        # participant's (or file's) eligible trials, as in the calculation.
+                        # With no trials left after excluding no-response trials, the
+                        # conditions come from all trials, as without a filter (the
+                        # block's note says its results will be blank).
+                        if (extra_filt_err and selection is not None
+                                and units_with_trials(_unit_filter_cache, available_rt_col).any()):
+                            values, discovery_failed, fully_failed = filtered_condition_values(
+                                _unit_filter_cache, groups, extra_filt_err, selection, available_rt_col)
+                        else:
+                            values, discovery_failed, fully_failed = (
+                                df_main_process[groups].drop_duplicates(), {}, set())
+                        combs = sort_combs(values, groups)
                         # Drop condition combinations with a missing grouping value, as
                         # the RT tab does. Otherwise a `col == nan` query is generated
                         # for each NaN combo, which raises (or matches nothing) — one
@@ -4863,6 +5514,13 @@ with tab_err:
                         # Refuse before the per-condition work, not after.
                         if len(combs) > MAX_CONDITIONS_PER_BLOCK:
                             raise _TooManyConditions(len(combs))
+                        if combs.empty:
+                            raise _NoConditions(empty_block_issue(
+                                block_label, extra_filt_err, selection if extra_filt_err else None,
+                                fully_failed, _unit_filter_cache, summary_unit, groups, available_rt_col))
+                        if discovery_failed:
+                            err_notes.append(discovery_note(idx + 1, extra_filt_err, extra_filt_err,
+                                                            discovery_failed, _unit_filter_cache))
                         for _, row in combs.iterrows():
                             if include_col_names:
                                 name_parts = [format_col_val_label(c, row[c]) for c in groups]
@@ -4944,21 +5602,23 @@ with tab_err:
     err_preview_clicked = st.button("▶ Preview Results", key="err_preview_btn", disabled=err_preview_blocked)
     if err_preview_clicked and not err_preview_blocked and err_preview_configs:
         # stlite: same fast/fallback calculation with Paco-style Cancel.
-        res_df = await run_with_progress(analyze_data_blocks_steps(
-            df_main_process, err_preview_configs, actual_group_col, cols_to_export,
-            glob_settings, mode="Error", name_col=name_col), "cancel_err_preview", cancel_analysis,
-            busy_message="Preparing proportions preview…")
-        st.dataframe(organize_final_columns(res_df, cols_to_export, [c['Condition_Name'] for c in err_preview_configs]), width="stretch")
-        _funnel = st.session_state.get("_trial_funnel_Error")
-        if _funnel:
-            st.caption(funnel_summary(_funnel, "Error", summary_unit, glob_settings['show_counts'],
-                                      label="Proportions block"))
+        try:
+            res_df, outcomes = await run_with_progress(analyze_blocks_steps(
+                df_main_process, err_preview_configs, actual_group_col, cols_to_export,
+                glob_settings, mode="Error", name_col=name_col, selection_cache=_unit_filter_cache),
+                "cancel_err_preview", cancel_analysis, busy_message="Preparing proportions preview…")
+        except MemoryError:
+            st.error(OUT_OF_MEMORY)
+        else:
+            outcomes.tab = "Proportions"
+            outcomes.add_discovery(err_notes)
+            show_preview(res_df, outcomes, err_preview_configs, "Error", "Proportions block")
 
 # --- SUMS AND COUNTS TABS ---
 with tab_sum:
-    sum_preview_configs, sum_issues = await summary_tab(SUMS_SPEC, analysis_names)
+    sum_preview_configs, sum_issues, sum_notes = await summary_tab(SUMS_SPEC, analysis_names)
 with tab_count:
-    count_preview_configs, count_issues = await summary_tab(COUNTS_SPEC, analysis_names)
+    count_preview_configs, count_issues, count_notes = await summary_tab(COUNTS_SPEC, analysis_names)
 
 # --- DOWNLOAD LOGIC ---
 # Snapshot semantics: clicking "Run Analysis & Prepare Downloads" computes the
@@ -5000,16 +5660,32 @@ if run_analysis_clicked and not export_issues:
         _t_analysis = time.perf_counter()  # stlite: diagnostics
         # One calculation per tab, merged in tab order: Averages, Proportions,
         # Sums, Counts.
-        tab_results = []
-        for _configs, _mode in ((rt_preview_configs, "RT"), (err_preview_configs, "Error"),
-                                (sum_preview_configs, "RT"), (count_preview_configs, "RT")):
+        tab_results, run_outcomes = [], []
+        for _tab, _configs, _mode, _notes in (
+                ("Averages", rt_preview_configs, "RT", rt_notes),
+                ("Proportions", err_preview_configs, "Error", err_notes),
+                ("Sums", sum_preview_configs, "RT", sum_notes),
+                ("Counts", count_preview_configs, "RT", count_notes)):
             if _configs:
-                tab_results.append(await await_steps(analyze_data_blocks_steps(
+                _result, _outcomes = await await_steps(analyze_blocks_steps(
                     df_main_process, _configs, actual_group_col, cols_to_export,
-                    glob_settings, mode=_mode, name_col=name_col), _analysis_status))  # stlite
+                    glob_settings, mode=_mode, name_col=name_col,
+                    selection_cache=_unit_filter_cache), _analysis_status)  # stlite
+                _outcomes.tab = _tab
+                _outcomes.add_discovery(_notes)
+                tab_results.append(_result)
+                run_outcomes.append(_outcomes)
         tab_results = [r for r in tab_results if not r.empty]
+        _blocking, _partial = outcome_messages(run_outcomes, summary_unit)
 
-        if not tab_results:
+        if _blocking:
+            # Every requested result must be calculable before a ZIP is
+            # published; a condition whose filter failed for everyone is not.
+            record_failed_attempt(_live_sig, "A filter can't be applied to any participant or file with the "
+                                  "trials it needs:\n\n" + "\n".join(f"- {line}" for line in _blocking)
+                                  + "\n\nCorrect the filter, then run the analysis again.")
+            tab_results = []
+        elif not tab_results:
             st.sidebar.error("No analysis configured!")
             # A failed run must not leave stale files on offer.
             st.session_state.pop('_export_snapshot', None)
@@ -5033,7 +5709,8 @@ if run_analysis_clicked and not export_issues:
                 {**glob_settings, 'timestamp': _ts, 'data_retention': data_retention,
                  'load_messages': _load_msgs, 'upload_signature': st.session_state.get('_last_parsed_sig'),
                  'row_counts': (len(df_raw), len(df_main_process), len(final_df)),
-                 'runtime_versions': runtime_versions},
+                 'runtime_versions': runtime_versions,
+                 'failed_evaluations': failed_evaluations_section(run_outcomes, summary_unit)},
                 rt_preview_configs, err_preview_configs, group_method, part_col_select, preprocessing_report,
                 sum_configs=sum_preview_configs, count_configs=count_preview_configs
             )
@@ -5043,26 +5720,50 @@ if run_analysis_clicked and not export_issues:
                 'filename': f'{folder}.zip',
                 'display_time': _now.strftime("%H:%M:%S"),
                 'signature': _live_sig,
+                'partial': _partial,
             }
+            st.session_state.pop('_export_attempt', None)
         st.session_state._diag_analysis = time.perf_counter() - _t_analysis  # stlite
         if tab_results:
             st.sidebar.success("✅ Analysis ZIP is ready to download.")
             st.set_page_config(page_title="✅ Results ready · Francis")
+    except MemoryError:
+        # A run-level failure: no new ZIP, never a ZIP with blank results.
+        record_failed_attempt(_live_sig, OUT_OF_MEMORY)
     finally:
         _analysis_slot.empty()
+elif run_analysis_clicked:
+    # Blocked by the block warnings: say so where the download is.
+    record_failed_attempt(_live_sig, "Resolve the block warnings listed above first.")
 
 _snap = st.session_state.get('_export_snapshot')
+_attempt = st.session_state.get('_export_attempt')
+if _attempt and _attempt['signature'] != _live_sig:
+    # Attempt-specific: settings or data have changed since.
+    st.session_state.pop('_export_attempt', None)
+    _attempt = None
+if _attempt:
+    st.sidebar.error(_attempt['message'])
 if _snap:
-    st.sidebar.download_button("⬇️ Download Analysis (.zip)", _snap['zip'], _snap['filename'],
-                               "application/zip", key='dl_analysis', on_click='ignore')
+    st.sidebar.download_button("⬇️ Download previous ZIP" if _attempt or export_issues
+                               else "⬇️ Download Analysis (.zip)",
+                               _snap['zip'], _snap['filename'], "application/zip", key='dl_analysis',
+                               on_click='ignore')
     st.sidebar.caption(f"Last generated at {_snap['display_time']}")
-    if export_issues:
+    if _attempt:
+        st.sidebar.warning(f"This ZIP is from the earlier run at {_snap['display_time']}, not from the run at "
+                           f"{_attempt['time']}, which could not prepare new results.")
+    elif export_issues:
         st.sidebar.warning("This ZIP is from the last successful run. Resolve the block warnings to prepare new results.")
     elif _snap['signature'] != _live_sig:
         st.sidebar.warning(
             "⚠️ Settings or data have changed since this ZIP was generated. "
             "Click **Run Analysis & Prepare Downloads** to refresh them."
         )
+    elif _snap.get('partial'):
+        st.sidebar.warning("Some results in this ZIP are blank because a filter can't be applied to some "
+                           "trials (listed in settings_report.md):\n\n"
+                           + "\n".join(f"- {line}" for line in _snap['partial']))
 
 # Timing and memory diagnostics for troubleshooting.
 with st.sidebar.expander("Diagnostics"):

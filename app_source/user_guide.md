@@ -135,15 +135,17 @@ Click **Run Analysis & Prepare Downloads** to produce the output CSV.
 **Participant ID Column**
 Choose the column that identifies each participant (usually `participant` in PsychoPy files). Shift uses this column to keep trials from different participants separate within each file. If your files do not have a participant column, choose `(None)` to use the source file name.
 
-**Group Data By**
-This controls what makes up one row in the output file.
+**One results row per**
+This controls what makes up one row in the results. With one file per participant — the usual case for PsychoPy data — both options give one row per participant; only the label of the row differs.
 
 | Option | When to use |
 |---|---|
-| *File Name (1 file = 1 row)* | Default. Each uploaded file becomes one output row. Safest: two participants with the same ID remain separate. |
-| *Participant ID (Merge files)* | Use for multi-session studies where you want a single output row per participant across sessions. All files sharing the same participant ID are merged before analysis. |
+| *Uploaded file* | Default. Each uploaded file becomes one row. Safest: two participants with the same ID remain separate. |
+| *Participant (files with the same ID combined)* | Use for multi-session studies where you want a single row per participant across sessions. All files with the same participant ID are combined before analysis. |
 
-> ⚠️ If you select *Participant ID* but the Participant ID Column is set to `(None)`, Francis falls back to grouping by file name.
+Below the choice, Francis notes when it makes a difference for your data: when some participants have more than one file (for example several sessions), and — with one row per uploaded file — when a file contains more than one participant ID, so that everyone in it would share one row. Francis can't tell whether the same ID in two files belongs to the same person; if different people share an ID, keep *Uploaded file*.
+
+> ⚠️ If you select *Participant* but the Participant ID Column is set to `(None)`, Francis falls back to one row per file.
 
 **Metadata Columns in Results (optional)**
 Use this only to copy participant-level metadata (e.g. `gender`, `age`, `group`) into the results CSV alongside the participant ID. Each selected column contributes the first row's value for that participant/group, so choose values that are constant within that group.
@@ -165,7 +167,7 @@ The count includes the header row, so it matches the last row number shown when 
 
 *Example:* A complete file has a header plus 350 rows of data (instructions, practice trials, and experimental trials combined). In Excel the last row is row 351. Set the minimum to 351. Any file where the last row is earlier than 351 — such as a participant who quit during the experiment — will be excluded.
 
-> The threshold is checked against each **file** individually — even when *Group Data By* is set to **Participant ID (Merge files)**. Rows are never summed across a participant's files before the check, so a participant whose session is split into several individually short files could be excluded. Choose a threshold that matches one complete file.
+> The threshold is checked against each **file** individually — even with one results row per **Participant**. Rows are never summed across a participant's files before the check, so a participant whose session is split into several individually short files could be excluded. Choose a threshold that matches one complete file.
 
 **2.2 Main Loop(s) Filter** *(PsychoPy only)*
 PsychoPy writes a column called `<loopName>.thisN` for every active loop. Rows where this counter is `NaN` are not part of that loop — e.g., they might correspond to instructions, practice phases, or inter-block screens.
@@ -192,6 +194,8 @@ When checked, Francis adds diagnostic columns to the output. These are useful fo
 - `_lower` / `_upper` — the computed outlier boundaries.
 - `_trls_outlier` — trials removed as outliers (Averages and Sums blocks only).
 - `_trls_final` — trials used to compute the final value.
+
+A count column is left empty, never 0, when the filter step it describes couldn't be applied to that participant's trials (see [How Francis applies a filter](#how-francis-applies-a-filter)). For Proportions, `_denom` is kept when only the numerator step fails.
 
 For Averages, Sums and Counts blocks these reconcile: `_trls_pre_filter − _trls_rejected_by_filter = _trls_post_filter`, and `_trls_post_filter − _trls_excluded_dv − _trls_outlier = _trls_final`. Where `_trls_outlier` is absent or empty — in the Counts tab, with outlier rejection off, or for a condition with fewer than 4 trials — count it as 0.
 
@@ -258,7 +262,7 @@ Francis trims leading and trailing whitespace when you edit an Arithmetic output
 
 ### New Column — Recode Values
 
-Creates a new column by assigning values based on conditions. Each rule pairs a filter expression with an output value. Rules are evaluated top to bottom — the first matching rule wins. Rows that do not match any rule receive the default value.
+Creates a new column by assigning values based on conditions. Each rule pairs a filter expression with an output value. Rules are evaluated top to bottom — the first matching rule wins. Rows that do not match any rule receive the default value. If a rule can't be applied (for example because it names a column that doesn't exist, or uses a method call), the block says so and the analysis waits until the rule is corrected, so the column never holds only default values by mistake.
 
 **Setting up a New Column — Recode Values block:**
 
@@ -423,7 +427,7 @@ Choose one or more columns whose unique values define your experimental conditio
 
 *Example:* Select `congruency` with values `congruent` and `incongruent`. Francis produces two output columns — one mean RT per condition.
 
-Select `(None)` to compute a single summary across all trials, without splitting by condition.
+Select `(None)` to compute a single summary across all trials, without splitting by condition. `(None)` can't be combined with columns: choosing it clears the selected columns, and choosing a column clears `(None)`.
 
 **Include column names in output**
 When condition values are numbers, they can be hard to identify in the output. Ticking this adds the column name as a prefix.
@@ -444,7 +448,7 @@ Choose the column to summarise (typically an RT column). The **Show only RT colu
 Tick this to analyse correct trials only. Francis removes trials whose value in the accuracy column is 0, using the PsychoPy accuracy column that matches the dependent variable (for example `key_resp_corr` for `key_resp_rt`). This is exactly the same as adding `key_resp_corr != 0` to the trial filter. It is a shortcut for PsychoPy data, available when the dependent variable ends in `_rt` and a matching `_corr` column exists. For data from other software, use the trial filter instead, e.g. `accuracy == 1` (with your accuracy column's name). It is off by default, and configurations saved before it existed load with it off.
 
 **Trial Filter**
-A pandas query expression applied within each condition, after all global and preprocessing filters. Use this to restrict the analysis to specific trials. If **Exclude Error Trials** is ticked, a trial must pass both.
+A pandas query expression applied within each condition, after all global and preprocessing filters. Use this to restrict the analysis to specific trials. If **Exclude Error Trials** is ticked, a trial must pass both. Francis applies the filter to each participant's trials separately (to each file's when files aren't merged), so one participant's data never changes another's result — see [How Francis applies a filter](#how-francis-applies-a-filter).
 
 *Examples:*
 - `key_resp_corr == 1` — include only correct trials (for this common case, you can tick **Exclude Error Trials** instead).
@@ -452,14 +456,14 @@ A pandas query expression applied within each condition, after all global and pr
 
 See the **Trial Filter — Syntax Reference** section below for full details.
 
-Below the filter, Francis shows how many trials it removes, for example *The trial filter removes 1,448 of 5,760 trials (25.1%). Removed per participant: 8.0–61.0% (highest: participant 7).* The range is given per row of the results: per participant when files are merged by participant ID, otherwise per file. It is left out when there is only one. The counts include only trials the block can use (trials with a value in every grouping column). With **Exclude Error Trials** ticked, the summary shows both steps, for example *Excluding error trials removes 412 of 5,760 trials (7.2%). The trial filter then removes 1,036 more (19.4%).* The filter's share is of the trials left after excluding errors. "The trial filter then removes no further trials" means the filter repeats what the checkbox already does. A filter that removes every trial is reported as a problem, and the analysis will not run until it is fixed. If a filter can't be applied to a participant's trials (for example because it names a column that doesn't exist), that participant's results for the block are left empty and a warning names the problem.
+Below the filter, Francis shows how many trials it removes, for example *The trial filter removes 1,448 of 5,760 trials (25.1%). Removed per participant: 8.0–61.0% (highest: participant 7).* The range is given per row of the results: per participant when files are merged by participant ID, otherwise per file. It is left out when there is only one. The counts include only trials the block can use (trials with a value in every grouping column). With **Exclude Error Trials** ticked, the summary shows both steps, for example *Excluding error trials removes 412 of 5,760 trials (7.2%). The trial filter then removes 1,036 more (19.4%).* The filter's share is of the trials left after excluding errors. "The trial filter then removes no further trials" means the filter repeats what the checkbox already does. A filter that removes every trial is reported as a problem, and the analysis will not run until it is fixed. A filter that can't be applied to anyone's trials (for example because it names a column that doesn't exist) is reported in the same way, with pandas' error message. If it can't be applied to some participants only, the block says so; their results for the block are left empty and listed when you run the analysis.
 
 **Outlier Rejection**
 Enable with the **Enable outlier rejection** checkbox. Two settings appear:
 
 *Scope:*
 - **Per Condition** — outlier bounds are calculated from the data within each condition separately.
-- **Global (Participant Level)** — bounds are calculated from all of a participant's valid trials for the dependent variable (or from trials matching the Trial Filter, if one is set). The same bounds are then applied to every condition. Use this when you want a single, stable reference per participant regardless of condition. If the Trial Filter can't be applied to a participant's trials, the bounds aren't calculated from all trials instead: that participant's result is left empty, with a warning.
+- **Global (Participant Level)** — bounds are calculated from all of a participant's valid trials for the dependent variable (or from trials matching the Trial Filter, if one is set). The same bounds are then applied to every condition. Use this when you want a single, stable reference per participant regardless of condition. If the Trial Filter can't be applied to a participant's trials, the bounds are never calculated from all trials instead: that participant's result is left empty and listed as a failed filter. If this happens for every participant, no new ZIP is prepared.
 
 *Method:*
 | Method | Threshold parameter | Notes |
@@ -573,7 +577,7 @@ An optional pandas query expression applied before counting, equivalent to the T
 
 See the **Trial Filter — Syntax Reference** section below.
 
-As in the Averages tab, Francis shows below the filter how many trials it removes. When **Exclude trials with no response** is ticked, these counts start after the no-response trials have been removed.
+As in the Averages tab, Francis shows below the filter how many trials it removes. When **Exclude trials with no response** is ticked, these counts start after the no-response trials have been removed, and the filter is applied to the remaining trials only (for each participant separately, as in the calculation).
 
 ---
 
@@ -602,6 +606,7 @@ Each **Analysis Block** adds up the values of a column for each combination of c
 - The measure is always Sum. Output columns end in `_sum`, e.g. `congruent_points_sum`.
 - **Zeros are included**, since 0 is often a valid score. Trials with `NaN` are skipped.
 - There is no conversion to milliseconds.
+- **Show only RT columns** starts unticked, so all columns are listed.
 - **Minimum trials per condition** works as in the Averages tab: below the minimum, the result is `NaN`. A condition with no trials and a minimum of 1 is therefore `NaN`, not 0.
 
 Sum needs numbers. If the column has no numeric values at all, or is empty, Francis warns in the block as soon as you select it; the results would be empty.
@@ -682,6 +687,21 @@ Use `and` and `or` with parentheses:
 (condition == 'switch') or (condition == 'repeat')
 ```
 
+### How Francis applies a filter
+
+**Per participant or file.** Francis applies the filter to each participant's trials on their own (to each file's trials when files aren't merged, following the sidebar's grouping setting), exactly as if each participant were analysed separately. This matters for a few kinds of expression whose answer depends on which trials pandas sees:
+
+- **A comparison with a list**, such as `key_resp_rt > [0.3, 0.5]`, compares trial by trial with the list, so it only works for a participant with exactly two trials. Use `key_resp_rt > 0.3` or `key_resp_rt in [0.3, 0.5]` instead.
+- **Membership in another column**, such as `choice not in excluded_choices`, uses the participant's own values of the other column.
+
+The condition list, the "matches no trials" check, the summary below the filter, the preview and the export all use the same per-participant selection.
+
+**Checked before the calculation.** Only two things are checked as you type: that the filter is a valid expression (e.g. no `rt >` or `rt = 1`), and that it uses only the allowed elements listed above. Francis follows Python's grammar, which is slightly stricter than pandas': write `(score > 0) and not flag`, not `(score > 0) & not flag`. Comments (`#` and what follows) are not allowed; a `#` inside quoted text, as in `label == "#1"`, is fine. Everything else — whether the columns exist, whether the values can be compared — is decided by applying the filter to the data.
+
+**When nothing is selected.** A filter that selects no trials for anyone stops the analysis, and so does a grouped block that ends up with no conditions at all, so a block never silently drops out of the results. For a block without grouping, a participant whose trials the filter selects none of simply gets a 0 (Counts) or a blank result. If **Exclude trials with no response** leaves no trials at all, the block says so and its results are blank; that doesn't stop the analysis.
+
+**When a filter can't be applied.** If a filter can't be applied to the trials of any participant who has trials for a condition, Francis doesn't prepare a new ZIP: the block or the sidebar names the tab, block, condition, filter and pandas' error message. The previous ZIP, if any, stays available and is labelled as coming from the earlier run. If the filter fails for some participants only, the other results are calculated as usual; the affected cells are left empty, the sidebar lists the participants, and `settings_report.md` gets a section **Filter Evaluations That Failed** with each participant's error. This also applies to the filter used for Global outlier bounds and to the numerator of a proportion. The trial summary after a preview leaves out participants whose filter failed and says how many.
+
 ### Column Name Rules
 
 - Dots in original column names are replaced with underscores on load — use `key_resp_rt`, not `key_resp.rt`.
@@ -727,6 +747,10 @@ The downloaded CSV has this column order:
 **Do I need to add my RT or accuracy columns to Metadata Columns in Results?**
 
 No. All input columns are available in the analysis tabs and filters automatically. This optional field adds extra participant metadata to the results CSV; it does not control which columns can be analysed.
+
+**Run Analysis says "No new ZIP was prepared".**
+
+A filter couldn't be applied to the trials of any participant who has trials for one of the conditions. The message names the block, the condition and pandas' error; correct the filter and run the analysis again. See [How Francis applies a filter](#how-francis-applies-a-filter).
 
 **My filter expression doesn't work — the column name looks right.**
 
