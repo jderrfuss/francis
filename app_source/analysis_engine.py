@@ -166,6 +166,29 @@ class AnalysisUnits:
         return _count(self.codes[mask & (self.codes >= 0)], self.n)
 
 
+def unit_keep_values(df, units, group_col, keep_cols, name_col):
+    """Each unit's value of the identity and metadata columns (keep_cols), in
+    the units' order: the unit's file names joined with ' | ' (several files
+    per participant), otherwise the value in the unit's first row. df must
+    have a unique index."""
+    pids = units.ids
+    keep_vals = {}
+    for k in keep_cols:
+        if k not in df.columns:
+            continue
+        if k == name_col and k == group_col:
+            keep_vals[k] = [str(p) for p in pids]
+        elif k == name_col:
+            sub = df[[group_col, k]].dropna(subset=[k]).drop_duplicates()
+            joined = sub.groupby(group_col)[k].agg(lambda s: ' | '.join(str(f) for f in s))
+            keep_vals[k] = [joined.get(p, '') for p in pids]
+        else:
+            first = df.loc[units.codes >= 0].drop_duplicates(subset=[group_col])   # first row of each group
+            fmap = dict(zip(first[group_col], first[k]))
+            keep_vals[k] = [fmap[p] for p in pids]
+    return keep_vals
+
+
 def unit_frame(df, positions):
     """The unit's rows as the per-participant calculation sees them."""
     if len(positions) and positions[-1] - positions[0] + 1 == len(positions):
@@ -629,20 +652,7 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
         return entry
 
     # Per-participant keep-column values.
-    keep_vals = {}
-    for k in keep_cols:
-        if k not in df.columns:
-            continue
-        if k == name_col and k == group_col:
-            keep_vals[k] = [str(p) for p in pids]
-        elif k == name_col:
-            sub = df[[group_col, k]].dropna(subset=[k]).drop_duplicates()
-            joined = sub.groupby(group_col)[k].agg(lambda s: ' | '.join(str(f) for f in s))
-            keep_vals[k] = [joined.get(p, '') for p in pids]
-        else:
-            first = df.loc[code_of >= 0].drop_duplicates(subset=[group_col])   # first row of each group
-            fmap = dict(zip(first[group_col], first[k]))
-            keep_vals[k] = [fmap[p] for p in pids]
+    keep_vals = unit_keep_values(df, units, group_col, keep_cols, name_col)
 
     # Text DVs are classified once per analysis, not once per condition.
     dv_kinds = {}

@@ -148,7 +148,9 @@ Below the choice, Francis notes when it makes a difference for your data: when s
 > ⚠️ If you select *Participant* but the Participant ID Column is set to `(None)`, Francis falls back to one row per file.
 
 **Metadata Columns in Results (optional)**
-Use this only to copy participant-level metadata (e.g. `gender`, `age`, `group`) into the results CSV alongside the participant ID. Each selected column contributes the first row's value for that participant/group, so choose values that are constant within that group.
+Use this only to copy participant-level metadata (e.g. `gender`, `age`, `group`) into the results CSV alongside the participant ID. The columns appear in the order you select them. Each selected column contributes the first row's value for that participant/group, so choose values that are constant within that group. If a selected column has more than one value within a participant or file (for example `age` entered differently in two sessions, or a per-trial column chosen by mistake), Francis names the column and an example below the field and in the settings report; the results still show the first row's value.
+
+You can export metadata without any analysis: choose the columns here and click **Run Analysis & Prepare Downloads** with no analysis blocks set up. The results then list each participant (or file) with its metadata — and with the global trial counts if *Include trial counts* is checked.
 
 **All input columns are available for analysis automatically.** You do not need to add RT, accuracy, condition or filter columns here. Choose the RT and accuracy columns in their analysis tabs and use condition/filter columns where needed. Leaving this field empty does not remove any columns from the dataset or the preprocessed-data export.
 
@@ -209,9 +211,9 @@ Global counts are also added once per participant: `trls_missing` and `trls_extr
 Downloads all current settings — filter choices, analysis blocks, grouping options — as a JSON file. Load it in a future session to restore your exact configuration without re-entering everything by hand.
 
 **Run Analysis & Prepare Downloads**
-Runs the active analysis blocks of all four analysis tabs (Averages, Proportions, Sums, Counts) and prepares one ZIP. For example, `francis_analysis_2026-11-12_14-35-09.zip` extracts to `francis_analysis_2026-11-12_14-35-09/` with three files.
+Runs the active analysis blocks of all four analysis tabs (Averages, Proportions, Sums, Counts) and prepares one ZIP. With no analysis blocks, it exports the Metadata Columns in Results and/or the global trial counts on their own. For example, `francis_analysis_2026-11-12_14-35-09.zip` extracts to `francis_analysis_2026-11-12_14-35-09/` with three files.
 
-- `results.csv` contains one row per participant and one column per condition.
+- `results.csv` contains one row per participant (or file) and one column per condition.
 - `settings_report.md` describes the analysis and records the upload name, SHA-256, row counts, build, and runtime.
 - `run_configuration.json` contains the settings captured for that run. Load it to restore the setup that produced the paired results.
 
@@ -735,10 +737,13 @@ To reload a configuration in a future session:
 
 The downloaded CSV has this column order:
 
-1. **Participant/metadata** — participant ID if selected, any optional Metadata Columns in Results, and the source filename in either grouping mode. Each selected column appears once.
-2. **Global trial counts** — `trls_total`, `trls_missing`, `trls_extreme_global`, `trls_valid_global` (only if *Include trial counts* is checked).
-3. **Analysis results** — one column per condition per analysis block, in tab order: Averages, Proportions, Sums, Counts.
-4. **Diagnostic counts** — per-condition counts and outlier bounds (only if *Include trial counts* is checked).
+1. **Participant ID and file name** — the participant ID if a Participant ID Column is selected, then the source file name in either grouping mode. With one row per participant, the file name lists all of that participant's files, separated by ` | `.
+2. **Metadata** — any Metadata Columns in Results, in the order you selected them. Each column appears once.
+3. **Global trial counts** — `trls_total`, `trls_missing`, `trls_extreme_global`, `trls_valid_global` (only if *Include trial counts* is checked).
+4. **Analysis results** — one column per condition per analysis block, in tab order: Averages, Proportions, Sums, Counts.
+5. **Diagnostic counts** — per-condition counts and outlier bounds (only if *Include trial counts* is checked), grouped by result in the same order as the results.
+
+Rows are sorted by participant ID (if selected), then by file name. Numbers within IDs and file names are compared as numbers, so `P2` comes before `P10` and `1_9_….csv` before `1_10_….csv`. Missing IDs come last. The previews in the analysis tabs use the same order.
 
 ---
 

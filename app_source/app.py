@@ -58,7 +58,7 @@ import asyncio  # stlite: cooperative progress / cancellation
 import gc  # stlite: release obsolete datasets before another upload
 import copy  # stlite: preserve setup while a replacement decision is pending
 from analysis_engine import (  # stlite: fast analysis
-    NO_DV, analyze_vectorised_steps, AnalysisUnits, FilterOutcomes, select_units_steps, query_unit,
+    NO_DV, analyze_vectorised_steps, AnalysisUnits, FilterOutcomes, select_units_steps, query_unit, unit_keep_values,
     condition_rows, error_text, unit_frame, SELECTED, EMPTY, SKIPPED, FAILED, UNDECIDED, STAGE_LABELS)
 
 # stlite: shallow frames isolate writes without eagerly copying every column.
@@ -1002,8 +1002,9 @@ def _check_expr_safety(expr, *, allow_math=False):
     return True
 
 def organize_final_columns(df, meta_cols, results=()):
-    """Order: metadata, global counts, results (in calculation order), then
-    detail columns. results: the actual result column names; a result is never
+    """Order: identity and metadata columns (meta_cols, in that order), global
+    counts, results (in calculation order), then detail columns, grouped by
+    result in the same order. results: the actual result column names; a result is never
     taken for a detail column, even if its name ends like one (e.g. a
     Proportions result on a column called score_mean_num)."""
     results = set(results)
@@ -1052,10 +1053,68 @@ def organize_final_columns(df, meta_cols, results=()):
                     best_suffix = suff
                     rank = r
         stem = col_name[:-len(best_suffix)] if best_suffix else col_name
-        return (stem, rank)
+        return (result_position.get(stem, len(values)), stem, rank)
+
+    result_position = {c: i for i, c in enumerate(values)}
 
     detail_counts.sort(key=get_count_sort_key)
     return df[present_meta + present_globs + values + detail_counts]
+
+_DIGIT_RUNS = re.compile(r'([0-9]+)')
+
+
+def natural_key(value):
+    """Sort key for a result row's identity value: numbers by value, text with
+    digit runs compared as numbers ('P2' before 'P10', '1_9_…' before
+    '1_10_…'), case-insensitive, missing values last."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return (1,)
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_)):
+        return (0, ((0, value, ''),), '')
+    text = str(value)
+    parts = tuple((0, int(part), '') if part[0] in '0123456789' else (1, 0, part.casefold())
+                  for part in _DIGIT_RUNS.split(text) if part)
+    return (0, parts, text)
+
+
+def sort_result_rows(df, sort_cols):
+    """Rows in natural order of sort_cols (participant ID, then file name)."""
+    columns = [c for c in sort_cols if c in df.columns]
+    if not columns or len(df) < 2:
+        return df
+    keys = [[natural_key(v) for v in df[c].tolist()] for c in columns]
+    order = sorted(range(len(df)), key=lambda i: tuple(k[i] for k in keys))
+    return df.iloc[order].reset_index(drop=True)
+
+
+def identity_table(df, group_col, keep_cols, settings, name_col):
+    """The results rows when no analysis is set up: one row per participant or
+    file with the identity and metadata columns and, if trial counts are
+    included, the global counts (the same values the analyses report)."""
+    if not df.index.is_unique:
+        df = df.reset_index(drop=True)
+    units = AnalysisUnits(df, group_col)
+    keep_vals = unit_keep_values(df, units, group_col, keep_cols, name_col)
+    pp_missing = st.session_state.get('_pp_missing_removed', {})
+    pp_extreme = st.session_state.get('_pp_extreme_removed', {})
+    pp_total = st.session_state.get('_pp_total_counts', {})
+    rows = []
+    for i, sub_id in enumerate(units.ids):
+        row = {group_col: sub_id, **{k: values[i] for k, values in keep_vals.items()}}
+        # setdefault: an ID or metadata column with a global count's name keeps its values.
+        if settings['show_counts']:
+            row.setdefault("trls_missing", pp_missing.get(sub_id, 0))
+            row.setdefault("trls_extreme_global", pp_extreme.get(sub_id, 0))
+            row.setdefault("trls_total", pp_total.get(sub_id, int(units.sizes.iloc[i])))
+            row.setdefault("trls_valid_global", int(units.sizes.iloc[i]))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def arrange_results(df, meta_cols, results, sort_cols):
+    """The results table as exported and previewed: columns, then rows."""
+    return sort_result_rows(organize_final_columns(df, meta_cols, results), sort_cols)
+
 
 def report_runtime_versions():
     versions = {}
@@ -1097,6 +1156,8 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
     lines.append(f"- **Participant Column:** {part_col}")
     lines.append(f"- **One Results Row Per:** {effective_grouping_label(group_method, part_col)}")
     lines.append(f"- **Metadata Columns Kept:** {', '.join(settings.get('keep_cols', [])) if settings.get('keep_cols') else '(None)'}")
+    for note in settings.get('metadata_variation', ()):
+        lines.append(f"  - ⚠️ {note}")
     if retention := settings.get('data_retention'):
         for kind, count in retention['loaded'].items():
             label = kind[0].upper() + kind[1:]
@@ -1169,6 +1230,9 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
     lines.append(f"- **Include Counts:** {settings['show_counts']}")
     if settings['show_counts']:
         lines.append(f"  - *Note: Lower and Upper columns in the output represent the calculated outlier cut-off boundaries.*")
+    if not (rt_configs or err_configs or sum_configs or count_configs):
+        lines.append("- **Analyses:** None. The results list each participant or file with the identity and "
+                     "metadata columns" + (" and trial counts." if settings['show_counts'] else "."))
     lines.append("")
 
     def _group_by_block(configs):
@@ -2240,6 +2304,23 @@ def grouping_notes(frame, name_col, part_col, by_file):
 # --- TRIAL SUMMARIES ---
 # "Unit" is one row of the results: a file, or a participant when files are
 # merged by participant ID. Summaries follow the sidebar's grouping setting.
+def metadata_variation_notes(df, group_col, keep_cols, name_col, unit):
+    """Warnings for metadata columns with more than one value within a
+    participant or file: the results show the value in its first row."""
+    columns = [c for c in dict.fromkeys(keep_cols) if c in df.columns and c not in (group_col, name_col)]
+    if not columns or group_col not in df.columns or df.empty:
+        return []
+    distinct = df.groupby(group_col)[columns].nunique(dropna=True)
+    notes = []
+    for column in columns:
+        varying = sorted(distinct.index[distinct[column] > 1], key=natural_key)
+        if varying:
+            notes.append(
+                f"Metadata column `{column}` has more than one value within {plural(len(varying), unit)} "
+                f"(e.g. `{unit_name(varying[0])}`). The results show each {unit}'s value in its first row.")
+    return notes
+
+
 def analysis_unit(group_col, name_col):
     return "file" if group_col == name_col else "participant"
 
@@ -3898,6 +3979,7 @@ trans_active_list = [] # List to store active transformations
 slot_loops_count = None
 slot_min_excluded = None
 slot_nan_ids = None
+slot_metadata_variation = None
 runtime_versions = report_runtime_versions()
 
 with st.sidebar:
@@ -4114,13 +4196,16 @@ with st.sidebar:
                 "Metadata Columns in Results (optional)",
                 _kc_opts,
                 key=kc_key,
-                help="Copy participant-level metadata (e.g., age or group) into the results CSV. "
-                     "Each column uses the first row's value per participant/group. "
+                help="Copy participant-level metadata (e.g., age or group) into the results CSV, in the order "
+                     "selected. Each column uses the first row's value per participant/group. To export only "
+                     "metadata, choose the columns and run the analysis without any analysis blocks. "
                      "All input columns remain available for preprocessing and analysis."
             )
             st.caption("RT, accuracy and condition columns are available automatically. "
                        "Choose them in the analysis tabs. Use this optional field only "
                        "for extra metadata in the results CSV.")
+            # Filled after the pipeline: metadata with several values per participant/file.
+            slot_metadata_variation = st.empty()
 
             # --- 2. GLOBAL FILTERS (INPUTS ONLY) ---
             st.markdown("---")
@@ -4387,14 +4472,34 @@ if slot_nan_ids is not None and actual_group_col in df_main_process.columns:
             for _text in _grouping_infos:
                 st.info(_text)
 
+# Metadata uses each participant's/file's first row; say where a column has
+# several values. Cached with the preprocessed data.
+metadata_variation = []
+if keep_cols:
+    _metadata_key = (actual_group_col, tuple(keep_cols))
+    if _pipeline.get('metadata_variation_key') != _metadata_key:
+        _pipeline['metadata_variation'] = metadata_variation_notes(
+            df_main_process, actual_group_col, keep_cols, name_col, analysis_unit(actual_group_col, name_col))
+        _pipeline['metadata_variation_key'] = _metadata_key
+    metadata_variation = _pipeline['metadata_variation']
+    if metadata_variation and slot_metadata_variation is not None:
+        with slot_metadata_variation.container():
+            for _text in metadata_variation:
+                st.warning(_text)
+
 # Defined before the tabs because the analysis tabs consume it.
+# Results columns start with the identity columns (participant ID, file name),
+# then the metadata in the order selected.
 cols_to_export = []
 if part_col_select != "(None)": cols_to_export.append(part_col_select)
-cols_to_export.extend(keep_cols)
 cols_to_export.append(name_col)
+cols_to_export.extend(keep_cols)
 # keep_cols may also contain name_col — dedupe (order-preserving) so the
 # output cannot carry the same column twice.
 cols_to_export = list(dict.fromkeys(cols_to_export))
+# Rows: by participant ID (when selected), then file name, in natural order.
+result_sort_cols = list(dict.fromkeys(
+    ([part_col_select] if part_col_select != "(None)" else []) + [name_col]))
 
 # ==========================================
 # 6. MAIN INTERFACE (TABS)
@@ -5272,7 +5377,7 @@ def show_preview(res_df, outcomes, configs, mode, block_label):
     failed_everywhere = {item['condition'] for item in outcomes.blocking()}
     # A table in which every result failed would only show blanks.
     if not failed_everywhere.issuperset(names):
-        st.dataframe(organize_final_columns(res_df, cols_to_export, names), width="stretch")
+        st.dataframe(arrange_results(res_df, cols_to_export, names, result_sort_cols), width="stretch")
     show_outcomes([outcomes], summary_unit)
     _funnel = st.session_state.get(f"_trial_funnel_{mode}")
     if _funnel and not blocking:
@@ -5677,6 +5782,13 @@ if run_analysis_clicked and not export_issues:
                 run_outcomes.append(_outcomes)
         tab_results = [r for r in tab_results if not r.empty]
         _blocking, _partial = outcome_messages(run_outcomes, summary_unit)
+        # Without analyses, metadata or trial counts alone are exported: one
+        # row per participant or file.
+        if not _blocking and not tab_results and (keep_cols or glob_settings['show_counts']) and not (
+                rt_preview_configs or err_preview_configs or sum_preview_configs or count_preview_configs):
+            _identity = identity_table(df_main_process, actual_group_col, cols_to_export, glob_settings, name_col)
+            if not _identity.empty:
+                tab_results = [_identity]
 
         if _blocking:
             # Every requested result must be calculable before a ZIP is
@@ -5686,7 +5798,9 @@ if run_analysis_clicked and not export_issues:
                                   + "\n\nCorrect the filter, then run the analysis again.")
             tab_results = []
         elif not tab_results:
-            st.sidebar.error("No analysis configured!")
+            st.sidebar.error("No participants or files remain after the filters." if df_main_process.empty else
+                             "Nothing to export yet. Set up an analysis in a tab, choose Metadata Columns in "
+                             "Results, or include trial counts.")
             # A failed run must not leave stale files on offer.
             st.session_state.pop('_export_snapshot', None)
         else:
@@ -5700,8 +5814,9 @@ if run_analysis_clicked and not export_issues:
                 merge_on = list(dict.fromkeys(merge_on))
                 final_df = pd.merge(final_df, other, on=merge_on, how='outer')
 
-            final_df = organize_final_columns(final_df, cols_to_export, [c['Condition_Name'] for c in (
-                rt_preview_configs + err_preview_configs + sum_preview_configs + count_preview_configs)])
+            final_df = arrange_results(final_df, cols_to_export, [c['Condition_Name'] for c in (
+                rt_preview_configs + err_preview_configs + sum_preview_configs + count_preview_configs)],
+                result_sort_cols)
             _now = datetime.datetime.now()
             _ts = _now.strftime("%Y-%m-%d_%H-%M-%S")
             folder = f'francis_analysis_{_ts}'
@@ -5710,7 +5825,8 @@ if run_analysis_clicked and not export_issues:
                  'load_messages': _load_msgs, 'upload_signature': st.session_state.get('_last_parsed_sig'),
                  'row_counts': (len(df_raw), len(df_main_process), len(final_df)),
                  'runtime_versions': runtime_versions,
-                 'failed_evaluations': failed_evaluations_section(run_outcomes, summary_unit)},
+                 'failed_evaluations': failed_evaluations_section(run_outcomes, summary_unit),
+                 'metadata_variation': metadata_variation},
                 rt_preview_configs, err_preview_configs, group_method, part_col_select, preprocessing_report,
                 sum_configs=sum_preview_configs, count_configs=count_preview_configs
             )
