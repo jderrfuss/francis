@@ -923,7 +923,7 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
         if settings['show_counts']:
             row_res.setdefault("trls_missing", pp_missing.get(sub_id, 0))
             row_res.setdefault("trls_extreme_global", pp_extreme.get(sub_id, 0))
-        if mode == "RT" and settings['show_counts']:
+        if settings['show_counts']:   # all four counts in every tab
             row_res.setdefault("trls_total", pp_total.get(sub_id, int(sizes.iloc[i])))
             row_res.setdefault("trls_valid_global", int(sizes.iloc[i]))
         for r in per_cond:

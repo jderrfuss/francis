@@ -1363,6 +1363,9 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
                 else:
                     no_response_status += ". Exclusion was requested. The target column has no paired RT name."
             lines.append(f"- Exclude trials with no response: {no_response_status}")
+            if first.get('include_extremes'):
+                lines.append("- Trials removed by Extreme Value Rejection: included (this block uses the "
+                             "preprocessed data without the Extreme Value Rejection blocks)")
             lines.append("")
             # 4. Trial Filter
             filt_e = first.get('Extra_Logic', '').strip()
@@ -1590,13 +1593,10 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
         if settings['show_counts']:
             row_res.setdefault("trls_missing", st.session_state.get('_pp_missing_removed', {}).get(sub_id, 0))
             row_res.setdefault("trls_extreme_global", st.session_state.get('_pp_extreme_removed', {}).get(sub_id, 0))
-
-        # --- MODE SPECIFIC PROCESSING ---
-        if mode == "RT":
-            if settings['show_counts']:
-                # trls_total: rows per participant before preprocessing blocks ran
-                row_res.setdefault("trls_total", st.session_state.get('_pp_total_counts', {}).get(sub_id, len(sub_df)))
-                row_res.setdefault("trls_valid_global", len(valid_df))
+            # trls_total: rows per participant before preprocessing blocks ran.
+            # In every tab, so Proportions-only results have all four counts.
+            row_res.setdefault("trls_total", st.session_state.get('_pp_total_counts', {}).get(sub_id, len(sub_df)))
+            row_res.setdefault("trls_valid_global", len(valid_df))
 
         for _, row in config_df.iterrows():
             c_name = row['Condition_Name']
@@ -2664,7 +2664,7 @@ CONFIG_BLOCK_FIELDS = {
     ),
     'err_blocks': (
         'err_grp', 'err_inc', 'err_filt', 'err_col', 'err_num', 'err_den',
-        'err_excl_to', 'err_ex', 'err_suf', 'err_pct', 'err_min_tr',
+        'err_excl_to', 'err_ex', 'err_suf', 'err_pct', 'err_min_tr', 'err_incl_ext',
     ),
     'sum_blocks': (
         'sum_grp', 'sum_inc_col', 'sum_filt', 'sum_dv', 'sum_filt_txt', 'sum_out_en',
@@ -3086,6 +3086,32 @@ def _derived_preprocessing_key(key):
     return key.startswith(('_pp_', '_formula_err_'))
 
 
+_PIPELINE_STATE_KEYS = ('_pipeline_cache', '_diag_pipeline_hit')
+
+
+def preprocessed_with_extremes(main, df_row_filtered, loop_cols_to_filter, actual_group_col,
+                               name_col, source_token, raw_frame):
+    """The preprocessed data as if the Extreme Value Rejection blocks weren't
+    there (for Proportions blocks that include extreme trials): every other
+    step is the same. Prepared once per preprocessing result and kept in its
+    cache entry (main); the main run's state is left as it was."""
+    entry = main.get('with_extremes')
+    if entry is None:
+        saved = {k: v for k, v in st.session_state.items()
+                 if _derived_preprocessing_key(k) or k in _PIPELINE_STATE_KEYS}
+        try:
+            st.session_state.pop('_pipeline_cache', None)
+            run = preprocess_cached(df_row_filtered, loop_cols_to_filter, actual_group_col, name_col,
+                                    source_token, raw_frame=raw_frame, keep_extremes=True)
+        finally:
+            for key in list(st.session_state):
+                if _derived_preprocessing_key(key) or key in _PIPELINE_STATE_KEYS:
+                    st.session_state.pop(key, None)
+            st.session_state.update(saved)
+        entry = main['with_extremes'] = {'frame': run['frame']}
+    return entry
+
+
 def source_groups(frame, name_col, actual_group_col):
     groups = {'files': set(frame[name_col].unique().tolist())}
     if actual_group_col != name_col:
@@ -3104,8 +3130,13 @@ def exclusion_messages(stage, excluded, *, limit=None):
 
 
 def preprocess_cached(df_row_filtered, loop_cols_to_filter, actual_group_col,
-                      name_col, source_token, *, raw_frame=None):
+                      name_col, source_token, *, raw_frame=None, keep_extremes=False):
+    """The preprocessed data (cached). keep_extremes: as if the Extreme Value
+    Rejection blocks weren't there (see preprocessed_with_extremes)."""
     signature = preprocessing_key(source_token, loop_cols_to_filter, actual_group_col, name_col)
+    if keep_extremes:
+        signature += '|keep-extremes'
+
     cached = st.session_state.get('_pipeline_cache')
     if cached is not None and cached['signature'] == signature:
         for key in list(st.session_state):
@@ -3334,7 +3365,7 @@ def preprocess_cached(df_row_filtered, loop_cols_to_filter, actual_group_col,
             else:
                 st.session_state.pop(f"_pp_count_{b_id}", None)
 
-        elif block_type == "Extreme Value Rejection":
+        elif block_type == "Extreme Value Rejection" and not keep_extremes:
             col   = st.session_state.get(f"tr_ext_col_{b_id}", "")
             selected = (col,)
             min_v = st.session_state.get(f"tr_ext_min_{b_id}", 0.15)
@@ -4425,6 +4456,52 @@ df_main_process = _pipeline['frame']
 _unit_filter_cache = unit_filter_cache(_pipeline, df_main_process, actual_group_col)
 summary_unit = analysis_unit(actual_group_col, name_col)
 preprocessing_report = _pipeline['report']
+# Proportions blocks may include the trials removed by Extreme Value
+# Rejection; the option appears only when such a block is applied.
+extremes_applied = any(b.get('type') == "Extreme Value Rejection" for b in preprocessing_report)
+
+
+def with_extremes():
+    """(frame, filter cache): the preprocessed data without the Extreme Value
+    Rejection blocks, prepared when a Proportions block first asks for it."""
+    entry = preprocessed_with_extremes(_pipeline, df_row_filtered, loop_cols_to_filter, actual_group_col,
+                                       name_col, st.session_state.get('_last_parsed_sig', id(df_raw)), df_raw)
+    return entry['frame'], unit_filter_cache(entry, entry['frame'], actual_group_col)
+
+
+def proportions_steps(configs, settings, selection_cache):
+    """(results, outcomes list, funnels) for Proportions configs. Blocks that
+    include extreme trials run on the data without Extreme Value Rejection;
+    their result columns are joined by participant/file to the others, whose
+    identity, metadata and global counts come from the main data."""
+    main = [c for c in configs if not c.get('include_extremes')]
+    extended = [c for c in configs if c.get('include_extremes')]
+    results, outcomes, funnels = pd.DataFrame(), [], []
+    if main:
+        results, main_outcomes = yield from analyze_blocks_steps(
+            df_main_process, main, actual_group_col, cols_to_export, settings, mode="Error",
+            name_col=name_col, selection_cache=selection_cache)
+        outcomes.append(main_outcomes)
+        funnels.append(st.session_state.get("_trial_funnel_Error"))
+    if extended:
+        frame, cache = with_extremes()
+        extra, extra_outcomes = yield from analyze_blocks_steps(
+            frame, extended, actual_group_col, cols_to_export, settings, mode="Error",
+            name_col=name_col, selection_cache=cache)
+        outcomes.append(extra_outcomes)
+        funnels.append(st.session_state.get("_trial_funnel_Error"))
+        base = results if not results.empty else identity_table(
+            df_main_process, actual_group_col, cols_to_export, settings, name_col)
+        shared = (set(cols_to_export) | set(GLOBAL_COUNT_COLS)) - {actual_group_col}
+        extra = extra[[c for c in extra.columns if c not in shared]]
+        if not extra.empty:
+            results = extra if base.empty else pd.merge(base, extra, on=actual_group_col, how='outer')
+            # Results in block order again (the arrangement keeps their order).
+            names = [c['Condition_Name'] for c in configs if c['Condition_Name'] in results.columns]
+            results = results[names + [c for c in results.columns if c not in set(names)]]
+    return results, outcomes, [f for f in funnels if f]
+
+
 data_retention = _pipeline['retention']
 unavailable_preprocessing = _pipeline['unavailable_inputs']
 preprocessing_issues = []
@@ -5370,18 +5447,23 @@ async def summary_tab(spec, name_tracker):
     return configs, issues, notes
 
 
-def show_preview(res_df, outcomes, configs, mode, block_label):
-    """The tab's results, the filter outcomes and the trial summary."""
-    blocking = outcome_messages([outcomes], summary_unit)[0]
+def show_preview(res_df, outcomes, configs, mode, block_label, funnels=None):
+    """The tab's results, the filter outcomes and the trial summary.
+    outcomes: one FilterOutcomes or a list (Proportions: one per data set,
+    with a trial summary each)."""
+    outcomes = outcomes if isinstance(outcomes, list) else [outcomes]
+    blocking = outcome_messages(outcomes, summary_unit)[0]
     names = [c['Condition_Name'] for c in configs]
-    failed_everywhere = {item['condition'] for item in outcomes.blocking()}
+    failed_everywhere = {item['condition'] for o in outcomes for item in o.blocking()}
     # A table in which every result failed would only show blanks.
     if not failed_everywhere.issuperset(names):
         st.dataframe(arrange_results(res_df, cols_to_export, names, result_sort_cols), width="stretch")
-    show_outcomes([outcomes], summary_unit)
-    _funnel = st.session_state.get(f"_trial_funnel_{mode}")
-    if _funnel and not blocking:
-        st.caption(funnel_summary(_funnel, mode, summary_unit, glob_settings['show_counts'], label=block_label))
+    show_outcomes(outcomes, summary_unit)
+    if funnels is None:
+        funnels = [f for f in [st.session_state.get(f"_trial_funnel_{mode}")] if f]
+    if not blocking:
+        for _funnel in funnels:
+            st.caption(funnel_summary(_funnel, mode, summary_unit, glob_settings['show_counts'], label=block_label))
 
 
 # Output names are unique across the whole analysis: the four tabs share one
@@ -5498,6 +5580,22 @@ with tab_err:
                 'no_response_requested': exclude_no_response,
                 'expected_rt_col': expected_rt_col,
             }
+            # Only offered while an Extreme Value Rejection block is applied.
+            include_extremes = extremes_applied and st.checkbox(
+                "Include trials removed by Extreme Value Rejection",
+                key=f"err_incl_ext_{block_id}",
+                help="Calculates this block as if the Extreme Value Rejection blocks in the Preprocessing tab "
+                     "weren't there, e.g. for overall accuracy across all trials as a sanity check. All other "
+                     "preprocessing (new columns, Missing Data Removal, sidebar filters) still applies. Other "
+                     "blocks and tabs are unaffected."
+            )
+            if include_extremes:
+                _restored = sum(st.session_state.get('_pp_extreme_removed', {}).values())
+                st.caption(f"Includes the {plural(_restored, 'trial')} removed by Extreme Value Rejection.")
+            # The data this block is calculated on, and its filter selections.
+            block_df, block_cache = df_main_process, _unit_filter_cache
+            if include_extremes and not preprocessing_issues:
+                block_df, block_cache = with_extremes()
 
             # === Exclude Trials from Analysis ===
             st.markdown('---')
@@ -5516,8 +5614,8 @@ with tab_err:
             # filter summary and no-trials check alike).
             if (extra_filt_err and not preprocessing_issues and groups
                     and not filter_expression_issue('', extra_filt_err)
-                    and all(c in df_main_process.columns for c in groups if c != "(None)")):
-                _summary = filter_summary(_unit_filter_cache, extra_filt_err, groups, summary_unit,
+                    and all(c in block_df.columns for c in groups if c != "(None)")):
+                _summary = filter_summary(block_cache, extra_filt_err, groups, summary_unit,
                                           available_rt_col)
                 if _summary:
                     st.caption(_summary)
@@ -5566,9 +5664,9 @@ with tab_err:
                 err_issues.append(expression_issue)
                 st.warning(expression_issue)
             elif (groups and target_col and not preprocessing_issues
-                  and (selection := block_selection(_unit_filter_cache, extra_filt_err, available_rt_col))
+                  and (selection := block_selection(block_cache, extra_filt_err, available_rt_col))
                   and (selection_problem := selection_issue(block_label, extra_filt_err, selection,
-                                                            _unit_filter_cache, summary_unit, available_rt_col,
+                                                            block_cache, summary_unit, available_rt_col,
                                                             grouped="(None)" not in groups))[0]):
                 err_issues.append(selection_problem[0])
                 st.warning(selection_problem[0])
@@ -5597,12 +5695,12 @@ with tab_err:
                         # conditions come from all trials, as without a filter (the
                         # block's note says its results will be blank).
                         if (extra_filt_err and selection is not None
-                                and units_with_trials(_unit_filter_cache, available_rt_col).any()):
+                                and units_with_trials(block_cache, available_rt_col).any()):
                             values, discovery_failed, fully_failed = filtered_condition_values(
-                                _unit_filter_cache, groups, extra_filt_err, selection, available_rt_col)
+                                block_cache, groups, extra_filt_err, selection, available_rt_col)
                         else:
                             values, discovery_failed, fully_failed = (
-                                df_main_process[groups].drop_duplicates(), {}, set())
+                                block_df[groups].drop_duplicates(), {}, set())
                         combs = sort_combs(values, groups)
                         # Drop condition combinations with a missing grouping value, as
                         # the RT tab does. Otherwise a `col == nan` query is generated
@@ -5622,10 +5720,10 @@ with tab_err:
                         if combs.empty:
                             raise _NoConditions(empty_block_issue(
                                 block_label, extra_filt_err, selection if extra_filt_err else None,
-                                fully_failed, _unit_filter_cache, summary_unit, groups, available_rt_col))
+                                fully_failed, block_cache, summary_unit, groups, available_rt_col))
                         if discovery_failed:
                             err_notes.append(discovery_note(idx + 1, extra_filt_err, extra_filt_err,
-                                                            discovery_failed, _unit_filter_cache))
+                                                            discovery_failed, block_cache))
                         for _, row in combs.iterrows():
                             if include_col_names:
                                 name_parts = [format_col_val_label(c, row[c]) for c in groups]
@@ -5653,6 +5751,7 @@ with tab_err:
                                 "Extra_Logic": extra_filt_err,
                                 "Measure": "Percentage" if scale_pct else "Ratio", "Scale_To_Pct": scale_pct,
                                 **no_response_settings,
+                                **({"include_extremes": True} if include_extremes else {}),
                                 "min_trials": block_min_trials_err, "suffix": suffix_val,
                                 "block_num": idx + 1, "group_cols": groups,
                                 "row_values": {col: row[col] for col in groups}
@@ -5675,6 +5774,7 @@ with tab_err:
                             "Extra_Logic": extra_filt_err,
                             "Measure": "Percentage" if scale_pct else "Ratio", "Scale_To_Pct": scale_pct,
                             **no_response_settings,
+                            **({"include_extremes": True} if include_extremes else {}),
                             "min_trials": block_min_trials_err, "suffix": suffix_val,
                             "block_num": idx + 1, "group_cols": [], "row_values": {}
                         })
@@ -5708,16 +5808,16 @@ with tab_err:
     if err_preview_clicked and not err_preview_blocked and err_preview_configs:
         # stlite: same fast/fallback calculation with Paco-style Cancel.
         try:
-            res_df, outcomes = await run_with_progress(analyze_blocks_steps(
-                df_main_process, err_preview_configs, actual_group_col, cols_to_export,
-                glob_settings, mode="Error", name_col=name_col, selection_cache=_unit_filter_cache),
+            res_df, outcomes, funnels = await run_with_progress(proportions_steps(
+                err_preview_configs, glob_settings, _unit_filter_cache),
                 "cancel_err_preview", cancel_analysis, busy_message="Preparing proportions preview…")
         except MemoryError:
             st.error(OUT_OF_MEMORY)
         else:
-            outcomes.tab = "Proportions"
-            outcomes.add_discovery(err_notes)
-            show_preview(res_df, outcomes, err_preview_configs, "Error", "Proportions block")
+            for _outcomes in outcomes:
+                _outcomes.tab = "Proportions"
+            outcomes[0].add_discovery(err_notes)
+            show_preview(res_df, outcomes, err_preview_configs, "Error", "Proportions block", funnels)
 
 # --- SUMS AND COUNTS TABS ---
 with tab_sum:
@@ -5772,14 +5872,21 @@ if run_analysis_clicked and not export_issues:
                 ("Sums", sum_preview_configs, "RT", sum_notes),
                 ("Counts", count_preview_configs, "RT", count_notes)):
             if _configs:
-                _result, _outcomes = await await_steps(analyze_blocks_steps(
-                    df_main_process, _configs, actual_group_col, cols_to_export,
-                    glob_settings, mode=_mode, name_col=name_col,
-                    selection_cache=_unit_filter_cache), _analysis_status)  # stlite
-                _outcomes.tab = _tab
-                _outcomes.add_discovery(_notes)
+                if _tab == "Proportions":
+                    # Blocks may include extreme trials (a second data set).
+                    _result, _outcome_list, _ = await await_steps(proportions_steps(
+                        _configs, glob_settings, _unit_filter_cache), _analysis_status)
+                else:
+                    _result, _outcomes = await await_steps(analyze_blocks_steps(
+                        df_main_process, _configs, actual_group_col, cols_to_export,
+                        glob_settings, mode=_mode, name_col=name_col,
+                        selection_cache=_unit_filter_cache), _analysis_status)  # stlite
+                    _outcome_list = [_outcomes]
+                for _outcomes in _outcome_list:
+                    _outcomes.tab = _tab
+                _outcome_list[0].add_discovery(_notes)
                 tab_results.append(_result)
-                run_outcomes.append(_outcomes)
+                run_outcomes.extend(_outcome_list)
         tab_results = [r for r in tab_results if not r.empty]
         _blocking, _partial = outcome_messages(run_outcomes, summary_unit)
         # Without analyses, metadata or trial counts alone are exported: one

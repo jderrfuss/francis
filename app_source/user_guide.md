@@ -201,7 +201,7 @@ A count column is left empty, never 0, when the filter step it describes couldn'
 
 For Averages, Sums and Counts blocks these reconcile: `_trls_pre_filter − _trls_rejected_by_filter = _trls_post_filter`, and `_trls_post_filter − _trls_excluded_dv − _trls_outlier = _trls_final`. Where `_trls_outlier` is absent or empty — in the Counts tab, with outlier rejection off, or for a condition with fewer than 4 trials — count it as 0.
 
-Global counts are also added once per participant: `trls_missing` and `trls_extreme_global` always, and `trls_total` and `trls_valid_global` when the analysis includes an Averages, Sums or Counts block.
+Global counts are also added once per participant: `trls_total`, `trls_missing`, `trls_extreme_global` and `trls_valid_global`, whichever tabs the analysis uses.
 
 ---
 
@@ -400,7 +400,7 @@ Rows where the selected column is `NaN` — or holds a non-numeric value, which 
 
 > **Units:** Francis does not convert units during preprocessing. If your data are in seconds, set Min and Max in seconds. If they are in milliseconds, set them in milliseconds.
 
-> **Scope:** Extreme value rejection is a global preprocessing step — it removes rows from the dataset for *all* subsequent analyses, in every analysis tab. This means those trials are also absent from error rate denominators. For example, a very slow correct response that exceeds Max RT will not be counted in the error rate denominator. If this is undesirable, omit this block and apply the bounds only within specific Averages or Sums blocks using the **Trial Filter** field (e.g. `key_resp_rt >= 0.15 and key_resp_rt <= 4.0`).
+> **Scope:** Extreme value rejection is a global preprocessing step — it removes rows from the dataset for *all* subsequent analyses, in every analysis tab. This means those trials are also absent from error rate denominators. For example, a very slow correct response that exceeds Max RT will not be counted in the error rate denominator. To keep those trials in a particular Proportions block, tick **Include trials removed by Extreme Value Rejection** in that block. To keep them in every other analysis instead, omit this block and apply the bounds within specific Averages or Sums blocks using the **Trial Filter** field (e.g. `key_resp_rt >= 0.15 and key_resp_rt <= 4.0`).
 
 **Block ordering matters:** Place Extreme Value Rejection blocks after any New Column — Arithmetic blocks whose output you still want to be available (columns created before a row-removal block survive into subsequent blocks). Place them before the analysis tabs run.
 
@@ -568,6 +568,11 @@ When this option is ticked, those non-response trials are excluded from both the
 When unticked (default), all trials with the target column values you specified are included, regardless of whether a response was recorded.
 
 > This option relies on PsychoPy's naming convention (`_corr` and `_rt` suffixes on the same response component). If the paired RT column cannot be found, a warning appears and the option has no effect.
+
+**Include trials removed by Extreme Value Rejection** *(appears only when an Extreme Value Rejection block is applied)*
+Calculates this block as if the Extreme Value Rejection blocks in the Preprocessing tab weren't there. Use it, for example, for overall accuracy across all trials as a sanity check, while the RT analyses still leave out the extreme trials. Everything else in preprocessing still applies to this block: new columns, Missing Data Removal and the sidebar filters. Other blocks and tabs are unaffected. Below the option, Francis shows how many trials it adds back. The settings report notes the blocks that include extreme trials. The global trial counts (`trls_extreme_global`, `trls_valid_global`, …) always describe the preprocessing with Extreme Value Rejection.
+
+> Shift blocks placed after an Extreme Value Rejection block see the extreme trials as neighbouring trials in this block's calculation, since those trials are present.
 
 ---
 
@@ -775,7 +780,7 @@ Francis requires at least 4 valid trials to compute reliable outlier bounds. Con
 
 **I want to apply extreme-value bounds to RT analyses only, not to error rate denominators.**
 
-Omit the Extreme Value Rejection block from the Preprocessing tab. Instead, add a Trial Filter expression inside each Averages block (e.g. `key_resp_rt >= 0.15 and key_resp_rt <= 4.0`). The bounds will apply only to those RT analyses and will not affect error rate counts.
+Keep the Extreme Value Rejection block and tick **Include trials removed by Extreme Value Rejection** in the Proportions blocks that should count all trials. Alternatively, omit the Extreme Value Rejection block and add a Trial Filter expression inside each Averages block (e.g. `key_resp_rt >= 0.15 and key_resp_rt <= 4.0`), so the bounds apply only to those RT analyses.
 
 **Can I compute something other than error rates in the Proportions tab?**
 
