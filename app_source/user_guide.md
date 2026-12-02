@@ -227,7 +227,7 @@ If a preprocessing edit makes a selected column unavailable, Francis keeps the s
 
 ## Preprocessing Tab
 
-Preprocessing blocks remove unwanted rows or create new columns. They run in the order you define them, after the Global Filters in the sidebar. Add as many blocks as needed using the **(+) Add New Block** button. Blocks can be deleted individually if more than one exists.
+Preprocessing blocks remove unwanted rows or create new columns. They run in the order you define them, after the Global Filters in the sidebar. Add as many blocks as needed using the **(+) Add New Block** button. The buttons at the right end of a block's header move it up (▲) or down (▼), or delete it (✕, after a confirmation). Deleting the only block resets it to an empty block instead. Analysis blocks in the other tabs have the same ✕.
 
 Use a new name for derived columns. Francis protects its source filename column and the selected participant ID column. If a block uses either name, choose a different name before preparing results.
 
@@ -414,7 +414,7 @@ At the bottom of the tab, **Prepare Preprocessed Data (.csv)** builds a CSV of t
 
 ## Averages Tab
 
-Each **Analysis Block** computes the mean or median of a column — typically an RT column — for each combination of condition values. Add additional blocks using **(+) Add New Analysis Block** if you need to analyse the same or different variables with different settings.
+Each **Analysis Block** computes the mean or median of a column — typically an RT column — for each combination of condition values. Add additional blocks using **(+) Add New Analysis Block** if you need to analyse the same or different variables with different settings. The ✕ at the right end of a block's header deletes the block after a confirmation; for the only block, it resets the block's settings instead.
 
 The analysis tabs are organised by what they compute: **Averages** (mean, median), **Proportions** (e.g. error rates), **[Sums](#sums-tab)** and **[Counts](#counts-tab)**. In earlier versions, Sums and Counts were part of this tab (then called *Reaction Times*). Settings files from those versions move such blocks to their new tabs when loaded, and the output column names stay the same.
 
@@ -757,6 +757,10 @@ Rows are sorted by participant ID (if selected), then by file name. Numbers with
 **Do I need to add my RT or accuracy columns to Metadata Columns in Results?**
 
 No. All input columns are available in the analysis tabs and filters automatically. This optional field adds extra participant metadata to the results CSV; it does not control which columns can be analysed.
+
+**A message says "Francis is not responding".**
+
+Francis runs inside a background process of your browser tab. If the browser pauses or ends that process (for example after the tab spent a long time in the background, or the computer slept), the page still reacts to clicks, but nothing happens. Francis checks regularly whether it still responds and shows this message after 30 seconds without an answer. If Francis was in the middle of a long calculation, the message disappears once it finishes. Otherwise, click **Reload page**; settings you haven't saved with **Save Current Configuration** are lost, so save them regularly during long sessions.
 
 **Run Analysis says "No new ZIP was prepared".**
 

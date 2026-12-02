@@ -1890,8 +1890,36 @@ for _blocks in BLOCK_LISTS:
         st.session_state[_blocks] = [str(uuid.uuid4())]
 
 def add_err_block(): st.session_state.err_blocks.append(str(uuid.uuid4()))
-def remove_err_block(b): 
-    if b in st.session_state.err_blocks: st.session_state.err_blocks.remove(b)
+def remove_block(blocks_key, block_id):
+    """Delete a block; the only block is replaced by a fresh one with default
+    settings (a reset), so a tab always has a block."""
+    blocks = st.session_state[blocks_key]
+    if block_id in blocks:
+        blocks.remove(block_id)
+    if not blocks:
+        blocks.append(str(uuid.uuid4()))
+
+
+def block_actions(blocks_key, block_id, label, delete_key, on_delete, args, moves=()):
+    """A block's action buttons: optional move buttons and ✕, which asks
+    before deleting the block (the only block is reset instead). The CSS
+    above pins this group to the right end of the block's header bar; without
+    it, the group is simply the block's first row.
+    moves: (label, key, disabled, on_click, help) per move button."""
+    with st.container(key=f"fg_actions_{delete_key}", horizontal=True, horizontal_alignment="right",
+                      gap="small"):
+        for text, key, disabled, on_click, help_text in moves:
+            st.button(text, key=key, disabled=disabled, on_click=on_click, args=(block_id,), help=help_text)
+        action = "Reset" if len(st.session_state[blocks_key]) == 1 else "Delete"
+        with st.popover("✕", help=f"{action} block"):
+            st.markdown(f"**{action} {label}?**")
+            st.caption("This clears all of its settings." if action == "Reset"
+                       else "The block and its settings are removed.")
+            st.button(action, key=delete_key, on_click=on_delete, args=args, type="primary")
+
+
+def remove_err_block(b):
+    remove_block('err_blocks', b)
 
 def add_trans_block(): st.session_state.trans_blocks.append(str(uuid.uuid4()))
 
@@ -1907,7 +1935,7 @@ def move_trans_block_down(b):
     if i < len(blocks) - 1:
         blocks[i], blocks[i + 1] = blocks[i + 1], blocks[i]
 def remove_trans_block(b):
-    if b in st.session_state.trans_blocks: st.session_state.trans_blocks.remove(b)
+    remove_block('trans_blocks', b)
     # Clean up any conditional column rule keys belonging to this block
     rules_key = f"tr_cond_rules_{b}"
     for rule_id in st.session_state.pop(rules_key, []):
@@ -3441,6 +3469,55 @@ st.markdown(
         [data-testid="stSidebar"][aria-expanded="true"] {
             min-width: 400px;
         }
+        /* A block's action buttons (✕, and ▲ ▼ in Preprocessing; see
+           block_actions) sit at the right end of its header bar. Streamlit
+           gives a keyed container the class st-key-<key>; if that ever
+           changes, the buttons are simply the block's first row. */
+        [data-testid="stExpander"] details { position: relative; }
+        [data-testid="stExpander"] [class*="st-key-fg_actions_"] {
+            position: absolute; top: 0.2rem; right: 0.5rem; z-index: 3; width: auto !important;
+        }
+        [class*="st-key-fg_actions_"] button { min-height: 1.85rem; min-width: 2.1rem; padding: 0 0.45rem; }
+        /* On the red header bar, Streamlit's see-through hover and disabled
+           styles blend into the bar: keep these buttons solid white, with a
+           red symbol on hover and a dimmed one when disabled. */
+        [class*="st-key-fg_actions_"] button,
+        [class*="st-key-fg_actions_"] button p {
+            background-color: #ffffff !important; color: #31333f !important;
+        }
+        [class*="st-key-fg_actions_"] button { border: 1px solid rgba(255, 255, 255, 0.9) !important; }
+        [class*="st-key-fg_actions_"] button:hover:not(:disabled),
+        [class*="st-key-fg_actions_"] button:hover:not(:disabled) p,
+        [class*="st-key-fg_actions_"] button:focus-visible,
+        [class*="st-key-fg_actions_"] button:focus-visible p { color: #d93636 !important; }
+        [class*="st-key-fg_actions_"] button:hover:not(:disabled),
+        [class*="st-key-fg_actions_"] button:focus-visible {
+            box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.75);
+        }
+        [class*="st-key-fg_actions_"] button:disabled,
+        [class*="st-key-fg_actions_"] button:disabled p {
+            background-color: #f6dede !important; color: rgba(49, 51, 63, 0.35) !important;
+        }
+        /* The popover's dropdown arrow, beside ✕, and the space Streamlit
+           keeps for it (which would push ✕ off centre). */
+        [class*="st-key-fg_actions_"] [data-testid="stPopoverButton"] div[aria-hidden="true"] { display: none; }
+        [class*="st-key-fg_actions_"] [data-testid="stPopoverButton"] > div { margin: 0 !important; }
+        /* Preprocessing and analysis blocks (expanders holding the block
+           actions): a red header bar and frame, so each block stands out. */
+        [data-testid="stExpander"]:has([class*="st-key-fg_actions_"]) { margin-bottom: 1.25rem; }
+        [data-testid="stExpander"]:has([class*="st-key-fg_actions_"]) > details {
+            border: 1px solid rgba(255, 75, 75, 0.55);
+        }
+        [data-testid="stExpander"]:has([class*="st-key-fg_actions_"]) > details > summary {
+            background: rgba(255, 75, 75, 0.85);
+        }
+        [data-testid="stExpander"]:has([class*="st-key-fg_actions_"]) > details > summary,
+        [data-testid="stExpander"]:has([class*="st-key-fg_actions_"]) > details > summary:hover,
+        [data-testid="stExpander"]:has([class*="st-key-fg_actions_"]) > details > summary p,
+        [data-testid="stExpander"]:has([class*="st-key-fg_actions_"]) > details > summary span { color: #fff; }
+        [data-testid="stExpander"]:has([class*="st-key-fg_actions_"]) > details > summary p {
+            font-weight: 700; font-size: 1rem;
+        }
     </style>
     """,
     unsafe_allow_html=True,
@@ -3510,6 +3587,28 @@ def _inject_sticky_tabs():
 (function () {{
     var d = window.parent.document;
     var w = window.parent;
+
+    // ── Scroll over number fields ───────────────────────────────────────
+    // Streamlit's number inputs cancel wheel events so that scrolling can't
+    // change their value, which also stops the page from scrolling while the
+    // pointer is over one. Scroll the nearest scrollable area here instead,
+    // only for wheel events already cancelled over a number input (so this
+    // does nothing if Streamlit stops cancelling them), never for pinch-zoom.
+    if (w._fgNumberWheel) w.removeEventListener('wheel', w._fgNumberWheel);
+    w._fgNumberWheel = function (e) {{
+        var t = e.target;
+        if (!e.defaultPrevented || e.ctrlKey || !t || t.tagName !== 'INPUT' || t.type !== 'number') return;
+        var el = t.parentElement;
+        while (el && el !== d.body && el !== d.documentElement) {{
+            var oy = w.getComputedStyle(el).overflowY;
+            if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight) break;
+            el = el.parentElement;
+        }}
+        if (!el || el === d.body || el === d.documentElement) el = d.scrollingElement || d.documentElement;
+        var unit = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? el.clientHeight : 1);
+        el.scrollBy(e.deltaX * unit, e.deltaY * unit);
+    }};
+    w.addEventListener('wheel', w._fgNumberWheel);
     // stlite: Streamlit 1.62 (bundled with stlite) draws tabs with React Aria
     // instead of BaseWeb, so the data-baseweb attributes are gone. Match both:
     // role="tablist"/"tab" is what React Aria sets.
@@ -4611,17 +4710,12 @@ with tab_trans:
     for idx, block_id in enumerate(st.session_state.trans_blocks):
         with st.expander(f"Preprocessing Block {idx + 1}", expanded=True):
 
-            # ── Move up / down ─────────────────────────────────────────────
-            if n_blocks > 1:
-                mc1, mc2, _ = st.columns([1, 1, 10])
-                with mc1:
-                    st.button("▲", key=f"tr_up_{block_id}", disabled=(idx == 0),
-                              on_click=move_trans_block_up, args=(block_id,),
-                              help="Move block up")
-                with mc2:
-                    st.button("▼", key=f"tr_dn_{block_id}", disabled=(idx == n_blocks - 1),
-                              on_click=move_trans_block_down, args=(block_id,),
-                              help="Move block down")
+            # ── Move up / down, delete ─────────────────────────────────────
+            block_actions('trans_blocks', block_id, f"Preprocessing Block {idx + 1}", f"tr_del_{block_id}",
+                          remove_trans_block, (block_id,),
+                          moves=[("▲", f"tr_up_{block_id}", idx == 0, move_trans_block_up, "Move block up"),
+                                 ("▼", f"tr_dn_{block_id}", idx == n_blocks - 1, move_trans_block_down,
+                                  "Move block down")] if n_blocks > 1 else ())
 
             # ── Type selector ──────────────────────────────────────────────
             type_key = f"tr_type_{block_id}"
@@ -4704,9 +4798,6 @@ with tab_trans:
                 if missing_ids := _pipeline['shift_missing_ids'].get(block_id):
                     st.warning(f"Shifted values are blank on {missing_ids:,} trial(s) with a missing participant ID.")
 
-                if len(st.session_state.trans_blocks) > 1:
-                    st.button("🗑️ Delete block", key=f"tr_del_{block_id}",
-                              on_click=remove_trans_block, args=(block_id,), type="secondary")
 
                 preceding_types = [
                     st.session_state.get(f"tr_type_{bid}", "")
@@ -4756,9 +4847,6 @@ with tab_trans:
                     st.selectbox("Column B", retain_column_options(k_b, opts_b), key=k_b,
                                  help="The secondary column for the operation.")
 
-                if len(st.session_state.trans_blocks) > 1:
-                    st.button("🗑️ Delete block", key=f"tr_del_{block_id}",
-                              on_click=remove_trans_block, args=(block_id,), type="secondary")
 
             # ── CONDITIONAL COLUMN ────────────────────────────────────────
             elif block_type == "New Column — Recode Values":
@@ -4824,9 +4912,6 @@ with tab_trans:
                               placeholder="e.g. switch",
                               help="Value assigned to every row that does not match any rule above.")
 
-                if len(st.session_state.trans_blocks) > 1:
-                    st.button("🗑️ Delete block", key=f"tr_del_{block_id}",
-                              on_click=remove_trans_block, args=(block_id,), type="secondary")
 
             # ── CUSTOM FORMULA ────────────────────────────────────────────
             elif block_type == "New Column — Custom Formula":
@@ -4860,9 +4945,6 @@ with tab_trans:
                 elif counts := _pipeline['formula_infinities'].get(block_id):
                     st.warning(formula_infinity_message(*counts) + " Infinite values can affect later calculations.")
 
-                if len(st.session_state.trans_blocks) > 1:
-                    st.button("🗑️ Delete block", key=f"tr_del_{block_id}",
-                              on_click=remove_trans_block, args=(block_id,), type="secondary")
 
             # ── MISSING DATA REMOVAL ───────────────────────────────────────
             elif block_type == "Missing Data Removal":
@@ -4914,9 +4996,6 @@ with tab_trans:
                     n_before, n_after = count_info
                     st.caption(f"{n_before - n_after:,} trial(s) removed · {n_after:,} remaining")
 
-                if len(st.session_state.trans_blocks) > 1:
-                    st.button("🗑️ Delete block", key=f"tr_del_{block_id}",
-                              on_click=remove_trans_block, args=(block_id,), type="secondary")
 
             # ── EXTREME VALUE REJECTION ────────────────────────────────────
             elif block_type == "Extreme Value Rejection":
@@ -4951,9 +5030,6 @@ with tab_trans:
                     n_before, n_after = count_info
                     st.caption(f"{n_before - n_after:,} trial(s) removed · {n_after:,} remaining")
 
-                if len(st.session_state.trans_blocks) > 1:
-                    st.button("🗑️ Delete block", key=f"tr_del_{block_id}",
-                              on_click=remove_trans_block, args=(block_id,), type="secondary")
 
     st.button("(+) Add New Block", on_click=add_trans_block)
 
@@ -5049,8 +5125,7 @@ def add_summary_block(blocks_key):
 
 
 def remove_summary_block(blocks_key, block_id):
-    if block_id in st.session_state[blocks_key]:
-        st.session_state[blocks_key].remove(block_id)
+    remove_block(blocks_key, block_id)
 
 
 def summary_block(spec, idx, block_id, name_tracker, configs, issues, notes):
@@ -5060,6 +5135,8 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues, notes):
     p = spec['prefix']
     blocks_key = spec['blocks']
     with st.expander(f"Analysis Block {idx + 1}", expanded=True):
+        block_actions(blocks_key, block_id, f"{spec['title']} Analysis Block {idx + 1}", f"{p}_del_{block_id}",
+                      remove_summary_block, (blocks_key, block_id))
 
         # === Define Conditions ===
         st.markdown('##### Define Conditions')
@@ -5278,9 +5355,6 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues, notes):
                 help="If the number of valid trials (after filtering and outlier rejection) in a condition falls below this value, the result is set to NaN."
             )
 
-        if len(st.session_state[blocks_key]) > 1:
-            st.button("🗑️ Delete Block", key=f"{p}_del_{block_id}", on_click=remove_summary_block,
-                      args=(blocks_key, block_id), type="secondary")
 
         # === Conditions Preview ===
         block_label = f"{spec['block_label']} {idx + 1}"
@@ -5489,6 +5563,8 @@ with tab_err:
 
     for idx, block_id in enumerate(st.session_state.err_blocks):
         with st.expander(f"Analysis Block {idx + 1}", expanded=True):
+            block_actions('err_blocks', block_id, f"Proportions Analysis Block {idx + 1}", f"err_del_{block_id}",
+                          remove_err_block, (block_id,))
 
             # === Define Conditions ===
             st.markdown('##### Define Conditions')
@@ -5642,8 +5718,6 @@ with tab_err:
                 help="If the number of trials in the denominator falls below this value, the result is set to NaN."
             )
 
-            if len(st.session_state.err_blocks) > 1:
-                st.button("🗑️ Delete Block", key=f"err_del_{block_id}", on_click=remove_err_block, args=(block_id,), type="secondary")
 
             # === Conditions Preview ===
             block_label = f"Proportions block {idx + 1}"

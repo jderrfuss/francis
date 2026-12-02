@@ -26,6 +26,17 @@
          the + simply reappears. */
       [data-testid="stFileUploader"] button[aria-label="Add files"] { display: none; }
       .francis-loading { max-width: 704px; margin: 6rem auto; padding: 0 16px; color: #555; }
+      /* Shown by the watchdog below when Francis stops responding. */
+      .francis-unresponsive {
+        position: fixed; top: 0.75rem; left: 50%; transform: translateX(-50%); z-index: 1000100;
+        max-width: min(640px, calc(100vw - 32px)); padding: 0.75rem 1rem; border-radius: 0.5rem;
+        background: #fff4e5; color: #4a2c00; border: 1px solid #f0b357;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); font-family: "Source Sans", sans-serif; line-height: 1.4;
+      }
+      .francis-unresponsive button {
+        margin-top: 0.5rem; padding: 0.3rem 0.9rem; border-radius: 0.4rem; border: 1px solid #c77d00;
+        background: #ffffff; color: #4a2c00; font: inherit; cursor: pointer;
+      }
     </style>
   </head>
   <body>
@@ -52,9 +63,54 @@
 
       // Version Python, guide and runtime settings together on each release so
       // stlite cannot combine a cached entrypoint with a different engine.
-      const build = "2026-12-01.1";
+      const build = "2026-12-02.1";
       const v = "?v=" + build;
       const root = document.getElementById("root");
+
+      // Francis runs Python in a background worker of this tab. If the browser
+      // suspends or loses that worker (or it gets stuck), the page still takes
+      // clicks but nothing answers. While the tab is visible, ask the worker
+      // for a trivial Python result every 30 s and when the tab comes back into
+      // view; if no answer arrives within 30 s, say so. The message goes away
+      // by itself as soon as an answer arrives (e.g. after a long calculation).
+      function startWatchdog(controller, worker) {
+        const PING_INTERVAL = 30000;
+        const NO_REPLY = 30000;
+        let pending = false;
+        let banner = null;
+        function show() {
+          if (banner) return;
+          banner = document.createElement("div");
+          banner.className = "francis-unresponsive";
+          banner.setAttribute("role", "alert");
+          banner.innerHTML =
+            "<strong>Francis is not responding.</strong> It may still be working on a large task. " +
+            "If this message doesn't go away, reload the page to continue. Settings you haven't " +
+            "saved will be lost.<br>";
+          const reload = document.createElement("button");
+          reload.type = "button";
+          reload.textContent = "Reload page";
+          reload.addEventListener("click", () => location.reload());
+          banner.append(reload);
+          document.body.append(banner);
+        }
+        function hide() {
+          banner?.remove();
+          banner = null;
+        }
+        function ping() {
+          if (pending || document.visibilityState !== "visible") return;
+          pending = true;
+          const timer = setTimeout(show, NO_REPLY);
+          controller.runPython("None").then(
+            () => { clearTimeout(timer); hide(); },
+            () => { clearTimeout(timer); show(); },
+          ).finally(() => { pending = false; });
+        }
+        setInterval(ping, PING_INTERVAL);
+        document.addEventListener("visibilitychange", ping);
+        worker?.addEventListener("error", ping);
+      }
 
       function showStartupError(error) {
         console.error("Francis startup failed", error);
@@ -112,6 +168,7 @@
         kernel?.addEventListener("loadError", onWorkerStartupError, { once: true });
         kernel?.addEventListener("loadFinished", () => {
           kernel.removeEventListener("loadError", onWorkerStartupError);
+          startWatchdog(controller, kernel._worker);
         }, { once: true });
       } catch (error) {
         showStartupError(error);
