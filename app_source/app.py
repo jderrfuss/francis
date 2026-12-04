@@ -51,6 +51,7 @@ import sys
 import uuid
 import datetime
 import json
+import warnings  # stlite: concat_files
 # stlite: sqlite3 removed with the visit counter (see below).
 import hashlib
 import time  # stlite: timings for the diagnostics panel
@@ -62,7 +63,16 @@ from analysis_engine import (  # stlite: fast analysis
     condition_rows, error_text, unit_frame, SELECTED, EMPTY, SKIPPED, FAILED, UNDECIDED, STAGE_LABELS)
 
 # stlite: shallow frames isolate writes without eagerly copying every column.
-pd.options.mode.copy_on_write = True
+# pandas 3 always works this way and deprecates the option.
+if int(pd.__version__.split('.')[0]) < 3:
+    pd.options.mode.copy_on_write = True
+# stlite: keep text in object columns, as in pandas 2. pandas 3's default 'str'
+# dtype would change behaviour without an error: with pyarrow installed its
+# regular expressions are ASCII-only (a 'réponse.rt' column became
+# 'r_ponse_rt'), text columns refuse numbers (e.g. a Recode output), and
+# astype(str) keeps blanks as missing instead of 'nan'. User filters and
+# formulas run on these columns too, so keep the pandas 2 behaviour throughout.
+pd.set_option('future.infer_string', False)
 from collections import Counter
 
 _T_RUN0 = time.perf_counter()  # stlite: start of this run, for the diagnostics panel
@@ -384,6 +394,95 @@ def mixed_csv_type_warnings(frame, file_spans):
         )
 
 
+def _pandas2_common_type(dtypes):
+    """pandas 2.3's find_common_type for NumPy types."""
+    dtypes = list(dict.fromkeys(dtypes))
+    if len(dtypes) == 1:
+        return dtypes[0]
+    if any(d.kind == 'b' for d in dtypes) and any(d.kind in 'iufc' for d in dtypes):
+        return np.dtype(object)
+    return _numpy_common_type(dtypes)
+
+
+def _numpy_common_type(dtypes):
+    try:
+        common = np.result_type(*dtypes)
+    except TypeError:
+        return np.dtype(object)
+    return np.dtype(object) if common.kind in 'mMSU' else common
+
+
+def _pandas2_concat_column(parts, rows):
+    """One combined column as pandas 2.3's concat built it. parts: per file,
+    the column's values, or None if the file lacks the column; rows: rows per
+    file. (With copy-on-write on, as here, pandas 2's read_csv kept each column
+    in its own block, so concat typed every column on its own.)"""
+    na = [values is None or (values.dtype.kind not in 'iub' and bool(pd.isna(values).all()))
+          for values in parts]
+    present = [values.dtype for values in parts if values is not None]
+    first = parts[0]
+    if first is not None and all(
+            values is not None and not missing and (values.dtype == first.dtype or values.dtype.kind in 'iub')
+            for values, missing in zip(parts, na)):
+        return np.concatenate(parts)  # pandas 2's uniform join units: NumPy's promotion
+
+    has_none = len(present) < len(parts)
+    if not has_none and len(set(present)) == 1:
+        target = present[0]
+    else:
+        typed = [values.dtype for values, missing in zip(parts, na) if not missing] or present
+        target = _pandas2_common_type(typed)
+        if has_none:
+            target = (np.dtype(object) if target.kind == 'b' else
+                      np.dtype(np.float64) if target.kind in 'iu' else target)
+    fill = np.nan if target.kind in 'fcO' or (target.kind in 'iu' and has_none) else None
+    filled = []
+    for values, missing, n in zip(parts, na, rows):
+        if (fill is None and values is not None) or not missing:
+            filled.append(values)
+        else:
+            value = None if values is not None and values.dtype == object and n and values[0] is None else fill
+            filled.append(np.full(n, value, dtype=target))
+    kinds = {values.dtype.kind for values in filled}
+    if len({values.dtype for values in filled}) > 1:
+        if any(len(values) for values in filled):
+            common = _numpy_common_type({values.dtype for values in filled})
+            filled = [values.astype(common, copy=False) for values in filled]
+        elif not (kinds <= set('iuf') or kinds <= set('biu')):
+            filled = [values.astype(object, copy=False) for values in filled]
+            kinds = {'O'}
+    result = np.concatenate(filled)
+    if 'b' in kinds and result.dtype.kind in 'iuf':
+        result = result.astype(object, copy=False)
+    return result
+
+
+def concat_files(frames):
+    """pd.concat(frames, ignore_index=True) with the column types of pandas 2.3.
+
+    pandas 3 no longer ignores files without rows (header-only CSVs, whose
+    columns are all object) or columns that are blank in a file when it
+    chooses a combined column's type. One header-only file in a ZIP then made
+    every RT column object, and a True/False column blank in one file kept
+    True/False where pandas 2 wrote 1.0/0.0. This reproduces pandas 2.3.3's
+    rules (with copy-on-write on, as the released app ran it) for the column
+    types read_csv gives (integer, float, true/false, object), so both versions
+    give the same frame."""
+    if len(frames) < 2:
+        return pd.concat(frames, ignore_index=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', FutureWarning)
+        columns = pd.concat([frame.iloc[:0] for frame in frames]).columns
+    takes = [frame.columns.get_indexer(columns) for frame in frames]
+    rows = [len(frame) for frame in frames]
+    data = {column: _pandas2_concat_column(
+                [None if take[j] < 0 else frame.iloc[:, take[j]].to_numpy() for frame, take in zip(frames, takes)],
+                rows)
+            for j, column in enumerate(columns)}
+    # The arrays are new (np.concatenate), so the frame can own them.
+    return pd.DataFrame(data, columns=columns, copy=False)
+
+
 _CSV_INFERENCE_LABELS = {
     'leading_zero': 'Leading zeros removed',
     'text_missing': 'Text read as missing',
@@ -571,7 +670,7 @@ def load_data_steps(uploaded_file):
     # stlite: service Cancel before concat without resetting a completed bar.
     # Collation is brief for typical studies, so it needs no separate UI phase.
     yield progress_total, progress_total, progress_text
-    full_df = pd.concat([df for _, df in all_dfs], ignore_index=True)
+    full_df = concat_files([df for _, df in all_dfs])
     all_dfs.clear()  # stlite: release source frames promptly after concat
     source_columns = list(full_df.columns)
     full_df.columns = full_df.columns.str.strip().str.replace(r'\W+', '_', regex=True)

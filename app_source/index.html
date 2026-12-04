@@ -63,7 +63,7 @@
 
       // Version Python, guide and runtime settings together on each release so
       // stlite cannot combine a cached entrypoint with a different engine.
-      const build = "2026-12-02.1";
+      const build = "2026-12-04.1";
       const v = "?v=" + build;
       const root = document.getElementById("root");
 
@@ -159,7 +159,7 @@
           },
           root,
         );
-        // stlite 1.9.2 reports worker startup through its internal kernel.
+        // stlite 1.13.0 reports worker startup through its internal kernel.
         const kernel = controller._kernel;
         const onWorkerStartupError = (event) => {
           controller.unmount();
