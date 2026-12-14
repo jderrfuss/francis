@@ -264,47 +264,89 @@ Francis trims leading and trailing whitespace when you edit an Arithmetic output
 
 ### New Column — Recode Values
 
-Creates a new column by assigning values based on conditions. Each rule pairs a filter expression with an output value. Rules are evaluated top to bottom — the first matching rule wins. Rows that do not match any rule receive the default value. If a rule can't be applied (for example because it names a column that doesn't exist, or uses a method call), the block says so and the analysis waits until the rule is corrected, so the column never holds only default values by mistake.
+Creates a new column by assigning values based on conditions. Each rule reads **If** (a filter expression) → **Then** (what the new column gets). Rules are evaluated top to bottom — the first matching rule wins. Rows that do not match any rule get the **Otherwise** value. If a rule can't be applied (for example because it names a column that doesn't exist, or uses a method call), the block says so and the analysis waits until the rule is corrected, so the column never holds only default values by mistake.
 
 **Setting up a New Column — Recode Values block:**
 
 1. Enter a name for the new column (e.g. `switch_rep`).
-2. Choose **Output type**. **Text** preserves labels such as `001`. **Number** stores numeric scores for calculations and filters such as `score == 1`. To match the same label in Text mode, use `score == '1'`.
+2. Choose how Francis reads the **Output values** (the *Then* and *Otherwise* fields):
+   - **Labels (used exactly as typed)** — every output is stored as text, character for character. `001` stays `001`, and `incongruent` is the word incongruent even if a column has that name. Use this for condition labels and codes. To filter the new column, put the label in quotes: `switch_rep == 'repeat'`, `code == '001'`.
+   - **Numbers and calculations** — outputs are numbers, or are worked out from columns (see below). To filter the new column, compare with a number: `score == 1`.
 3. Click **＋ Add Rule** to add a rule. Each rule has two fields:
-   - **Condition** — a filter expression using the same syntax as the Trial Filter (e.g. `task == prev_task`). Multiple conditions can be combined with `and` / `or` and parentheses.
-   - **Output value** — the label assigned to rows matching this condition (e.g. `repeat`).
+   - **If** — a filter expression using the same syntax as the Trial Filter (e.g. `task == prev_task`). Multiple conditions can be combined with `and` / `or` and parentheses.
+   - **Then** — what rows matching this condition get (e.g. `repeat` with Labels, or `5 - score` with Numbers and calculations).
 4. Add as many rules as needed.
-5. Enter a **Default value** for rows that match none of the rules (e.g. `switch`). In Number mode, leave an output or default blank to record a missing value.
+5. Enter an **Otherwise** value for rows that match none of the rules (e.g. `switch`, or `score`).
+
+**Numbers and calculations.** With this setting, each *Then* value and the *Otherwise* value can be:
+
+| Output | Example | Gives |
+|---|---|---|
+| A number, or blank | `1`, `0.5`, *(blank)* | that number; blank is a missing value |
+| A column name | `score` | the value of that column in the same trial |
+| A calculation | `5 - score`, `rt * 1000`, `log(rt)` | numbers, using the same syntax and maths functions as **Custom Formula** |
+| `concat(...)` | `concat(C, D)` | text: the values joined with `_`. Text is kept exactly (`001` stays `001`); numbers are written as in the Arithmetic block's Concatenate (`1.0` is written `1`) |
+| Text in quotes | `'none'` | that text |
+
+Each output is worked out only on the trials its rule assigns (the first matching rule still wins), so `log(rt)` on a rule such as `rt > 0` never sees the other trials. Column copies, `concat` and calculations such as `5 - score` give a blank where an input is blank: `5 - score` is blank where `score` is blank, and `concat(C, D)` is blank where `C` or `D` is. (A few calculations give a value even then, e.g. a power of zero, `score ** 0`, is always 1.) Here, a word without quotes is always a column name, so `repeat` on its own names a column; write `'repeat'` or choose Labels instead. A column holds either numbers or text, so all outputs in a block must give numbers (numbers, column names with numbers, calculations), or all must give text (`concat`, quoted text, column names with text); blanks fit either. If a calculation produces infinite values, the block and settings report show how many. `concat` must be the whole output (not part of a calculation). Because it joins with `_`, values that already contain `_` can give the same label for different pairs (`A_B` + `C` and `A` + `B_C` both give `A_B_C`).
+
+Calculations need columns of numbers. If some trials in a column hold text (e.g. `timeout`), Francis reads the whole column as text, and on text `+` would join the values (`120` and `5` would give `1205`). Francis therefore stops a calculation that gives text; use a **New Column — Arithmetic** block to add or subtract such columns (it reads the numbers and leaves the text blank).
+
+If an output names a column that doesn't exist, uses something Francis doesn't allow (such as a method call), gives True/False (put comparisons in the condition instead), is a calculation that gives text, or mixes numbers and text with the other outputs, the block says so and the analysis waits until it is corrected. Francis checks every output, including those of rules that match no trials in the current data (the message then says so), so the settings also work with other files.
 
 The resulting column is immediately available as a grouping variable in the analysis tabs, or as an input to later preprocessing blocks.
 
 *Example — task-switching:*
 
-| Condition | Output value |
+| If | Then |
 |---|---|
 | `prev_task != prev_task` | `first_trial` |
 | `task == prev_task` | `repeat` |
-| *(default)* | `switch` |
+| *Otherwise* | `switch` |
 
 Using `task` and a **Shift** block to create `prev_task` first, this produces a `switch_rep` column. The first rule catches trials with no preceding trial (the first trial in each participant's file, where `prev_task` is empty). The expression `prev_task != prev_task` is the standard way to test for an empty (missing) value: a missing value is the only thing that is not equal to itself. You can then group by `switch_rep` in the analysis tabs, and use a Trial Filter such as `switch_rep != 'first_trial'` to exclude those trials from the analysis.
 
 *Example — response type classification:*
 
-| Condition | Output value |
+| If | Then |
 |---|---|
 | `response_corr == 1` | `correct` |
 | `response_corr == 0 and response_rt > 0` | `error` |
-| *(default)* | `omission` |
+| *Otherwise* | `omission` |
 
 *Example — RT binning:*
 
-| Condition | Output value |
+| If | Then |
 |---|---|
+| `response_rt == 0` | `no_response` |
 | `response_rt < 0.3` | `fast` |
 | `response_rt < 0.6` | `medium` |
-| *(default)* | `slow` |
+| `response_rt >= 0.6` | `slow` |
+| *Otherwise* | `no_response` |
 
-Because rules are evaluated in order, a trial with RT = 0.25 matches the first rule and is labelled `fast`, never reaching the second.
+Because rules are evaluated in order, a trial with RT = 0.25 matches the `fast` rule, never reaching the `medium` one. A trial without an RT (a blank cell: no response) matches none of the comparisons, so it is labelled `no_response` by the Otherwise value rather than `slow`. The first rule is for experiments that record a missing response as an RT of `0`: without it those trials would be labelled `fast`. If the new column is called `rt_bin`, exclude those trials with a Trial Filter such as `rt_bin != 'no_response'`.
+
+*Example — reverse-scoring questionnaire items (Numbers and calculations):*
+
+With item scores of 1–4 in `score` and a `reverse` column that is `1` for reverse-scored items and `0` otherwise:
+
+| If | Then |
+|---|---|
+| `reverse == 0` | `score` |
+| `reverse == 1` | `5 - score` |
+| *Otherwise* | *(blank)* |
+
+Reverse-scored items become `5 - score` (1↔4, 2↔3); all other items keep their score. An item whose `reverse` value is missing or anything other than 0 or 1 is left blank, so a mistake in the flags shows up as a missing score instead of a wrong one. If you have checked that every item is flagged 0 or 1, one rule, `reverse == 1` → `5 - score` with Otherwise `score`, gives the same scores. Use the new column as the dependent variable in **Sums** or **Averages**.
+
+*Example — one RT column from two response types (Numbers and calculations):*
+
+| If | Then |
+|---|---|
+| `resp_type == 'key'` | `key_resp_rt` |
+| `resp_type == 'mouse'` | `mouse_rt` |
+| *Otherwise* | *(blank)* |
+
+Each trial takes its RT from the column that recorded it; trials of any other type are left blank.
 
 > The condition syntax is identical to the Trial Filter — see the **Trial Filter — Syntax Reference** section for full details, including how to combine conditions with `and`, `or`, and parentheses.
 
@@ -360,7 +402,7 @@ In Custom Formula, `log(x)` and `log10(x)` produce negative infinity (`-inf`) fo
 
 > **Column names with dots:** Francis converts all dots in PsychoPy column names to underscores when loading your files. So `resp.rt` becomes `resp_rt`, and `key_resp.corr` becomes `key_resp_corr`. Use the underscore form in your formula. The block displays a reminder of this.
 
-> Use **New Column — Recode Values** to assign different values based on conditions. The maths functions above are available in Custom Formula. Trial Filters and Recode conditions use comparisons and arithmetic.
+> Use **New Column — Recode Values** to assign different values based on conditions. The maths functions above are available in Custom Formula and in Recode's calculated Number outputs. Trial Filters and Recode conditions use comparisons and arithmetic.
 
 **Example:**
 

@@ -44,6 +44,7 @@ import zipfile
 import io
 import re
 import ast
+import unicodedata
 import math
 import tokenize
 import os
@@ -1232,8 +1233,63 @@ def report_runtime_versions():
     return versions
 
 
-def formula_infinity_message(positive, negative):
-    return f"Formula produced infinite values ({positive:,} positive, {negative:,} negative)."
+def formula_infinity_message(positive, negative, source="Formula"):
+    return f"{source} produced infinite values ({positive:,} positive, {negative:,} negative)."
+
+
+RECODE_INFINITY_SOURCE = "Calculated outputs"
+RECODE_OUTPUT_MODES = {'Text': 'Labels (used exactly as typed)', 'Number': 'Numbers and calculations'}
+RECODE_OUTPUT_CAPTIONS = {
+    'Text': "Each output is stored as text exactly as typed: `001` stays `001`, and words are never "
+            "read as column names.",
+    'Number': "Type a number, a column name to copy its values (`score`), or a calculation such as "
+              "`5 - score` or `concat(C, D)`. Put text in quotes (`'none'`): a word without quotes is read as "
+              "a column name. Leave a field blank for a missing value.",
+}
+RECODE_OUTPUT_HELP = (
+    "How Francis reads the *Then* and *Otherwise* values.\n\n"
+    "**Labels (used exactly as typed)** — every output is stored as text, character for character. "
+    "`001` stays `001` and `incongruent` is the word incongruent, even if a column has that name. "
+    "Use this for condition labels and codes. Filter the new column with quotes, e.g. `new_col == '001'`.\n\n"
+    "**Numbers and calculations** — each output is one of:\n"
+    "- a number (`1`, `0.5`), or blank for a missing value\n"
+    "- a column name (`score` copies that column's value)\n"
+    "- a calculation with Custom Formula syntax (`5 - score`, `rt * 1000`, `log(rt)`)\n"
+    "- `concat(C, D)`, which joins columns with `_` (text exactly as it is, numbers as in Arithmetic's "
+    "Concatenate: `1.0` → `1`)\n"
+    "- text in quotes (`'none'`)\n\n"
+    "Each output is worked out only on the rows its rule assigns. Column copies, `concat` and "
+    "calculations such as `5 - score` give a blank where an input is blank. "
+    "All outputs in a block must give numbers, or all must give text. Filter numbers without quotes, "
+    "e.g. `new_col == 1`."
+)
+
+
+def infinity_counts(values):
+    """(positive, negative) infinite values in a column, or None if there are none."""
+    positive = int(values.isin([np.inf]).sum())
+    negative = int(values.isin([-np.inf]).sum())
+    return (positive, negative) if positive or negative else None
+
+
+class DisallowedFormula(ValueError):
+    """A Custom Formula (or calculated Recode output) outside the allowlist."""
+
+
+def evaluate_formula(frame, formula, engine=None):
+    """Custom Formula's evaluation, shared by Recode's calculated outputs.
+    Recode passes engine='python': the engine the browser always uses (Pyodide
+    has no numexpr), so native runs match it, including for text columns."""
+    if not _check_expr_safety(formula, allow_math=True):
+        raise DisallowedFormula(
+            "Formula contains disallowed syntax or an oversized constant expression. "
+            "Use column names, operators, and one argument per maths function "
+            f"({', '.join(_FORMULA_MATH_FUNCTIONS)})."
+        )
+    # stlite: engine=None (pandas' default) instead of 'numexpr': Pyodide has no
+    # numexpr, so pandas uses its pure-Python engine. Safety never came from
+    # the engine but from _check_expr_safety above.
+    return frame.eval(formula, engine=engine, local_dict={})
 
 
 def generate_settings_report(settings, rt_configs, err_configs, group_method, part_col, preprocessing_blocks,
@@ -1305,10 +1361,14 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
             elif btype == 'New Column — Recode Values':
                 lines.append(f"{i}. **New Column — Recode Values — {b['new_col_name']}**")
                 if b.get('output_type') == 'Number':
-                    lines.append("   - Output type — Number (blank values are missing)")
+                    lines.append(f"   - Output values — {RECODE_OUTPUT_MODES['Number']} (blank values are missing)")
+                else:
+                    lines.append(f"   - Output values — {RECODE_OUTPUT_MODES['Text']}")
                 for cond, val in b.get('rules', []):
                     lines.append(f"   - If `{cond}` → `{val}`")
-                lines.append(f"   - *(default)* → `{b.get('default', '')}`")
+                lines.append(f"   - Otherwise → `{b.get('default', '')}`")
+                if counts := b.get('infinity_counts'):
+                    lines.append(f"   - {formula_infinity_message(*counts, RECODE_INFINITY_SOURCE)}")
             elif btype == 'New Column — Custom Formula':
                 lines.append(f"{i}. **New Column — Custom Formula — {b['new_col_name']}**: `{b['formula']}`")
                 if counts := b.get('infinity_counts'):
@@ -1538,15 +1598,205 @@ def parse_recode_number(value, label):
     return number
 
 
+class RecodeCalculation(str):
+    """A Numbers-and-calculations output that isn't a number or blank: a column
+    name, a calculation (Custom Formula syntax), concat(...) or 'quoted text'."""
+
+
+def recode_number_output(value, label):
+    """A fixed output (a number, or NaN for blank) or, for anything that isn't a
+    number, a RecodeCalculation. Settings that worked before calculations
+    existed only had numbers and blanks, so they keep their meaning."""
+    text = str(value).strip()
+    try:
+        return parse_recode_number(text, label)
+    except ValueError:
+        if not text or _is_number(text):
+            raise   # 'inf', 'nan': numbers, but not usable ones
+        return RecodeCalculation(text)
+
+
+def _is_number(text):
+    try:
+        pd.to_numeric(text)
+    except (ValueError, OverflowError):
+        return False
+    return True
+
+
 class RecodeRuleError(ValueError):
     """A Recode rule that can't be applied: the block stops (never a column of
     default values that looks like a result)."""
 
 
+_CONCAT_USAGE = ("`concat` joins two or more column names (or 'quoted text') with `_`, "
+                 "e.g. `concat(C, D)`.")
+
+
+def _concat_arguments(formula, where):
+    """The argument texts of an output written as concat(...), or None for any
+    other output. Raises RecodeRuleError for a concat with unusable arguments."""
+    # Each backticked name becomes an identifier with the same UTF-8 length,
+    # so the parsed offsets still locate the arguments in the original text.
+    cleaned = _BACKTICK_RE.sub(lambda m: m.group(1) or '_' + 'x' * (len(m.group(0).encode()) - 1), formula)
+    try:
+        call = ast.parse(cleaned, mode='eval').body
+    except (SyntaxError, ValueError):
+        return None
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'concat'):
+        return None
+    if call.keywords or len(call.args) < 2 or not all(
+            isinstance(arg, ast.Name) or (isinstance(arg, ast.Constant) and isinstance(arg.value, str))
+            for arg in call.args):
+        raise RecodeRuleError(f"{where}: {_CONCAT_USAGE}")
+    return [ast.get_source_segment(formula, arg) for arg in call.args]
+
+
+_RECODE_NAME_HINT = (" Here a word is read as a column name: put text in quotes (e.g. `'none'`), "
+                     "or choose Labels (used exactly as typed).")
+
+
+def _recode_parts(formula):
+    """(parsed output, [(name node, column name)]): the names it uses, bare or
+    backticked, not the maths functions it calls. Only for outputs that passed
+    _check_expr_safety, so the text parses."""
+    backticked = []
+    # Each backticked name becomes a placeholder identifier that occurs nowhere
+    # in the output, even after Python's NFKC normalisation of names, so a bare
+    # name can never be taken for a placeholder (a column called `_fg_col_0_`
+    # was once read as the first backticked column).
+    prefix, text = '_fg_col_', unicodedata.normalize('NFKC', formula)
+    while prefix in text:
+        prefix += 'x'
+
+    def placeholder(match):
+        if match.group(1):
+            return match.group(1)
+        backticked.append(match.group(0)[1:-1])
+        return f"{prefix}{len(backticked) - 1}_"
+    tree = ast.parse(_BACKTICK_RE.sub(placeholder, formula), mode='eval')
+    by_placeholder = {f"{prefix}{i}_": name for i, name in enumerate(backticked)}
+    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    uses = [(node, by_placeholder.get(node.id, node.id)) for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and id(node) not in called]
+    return tree, uses
+
+
+def _recode_columns(formula):
+    """The column names an output uses, in order of appearance."""
+    return list(dict.fromkeys(name for _, name in _recode_parts(formula)[1]))
+
+
+def _recode_formula(frame, formula, where):
+    """A calculated output evaluated on frame. Each name is bound to exactly
+    the column of that name: the expression is evaluated on a frame holding
+    only those columns, renamed to internal names. frame.eval would otherwise
+    also resolve pandas' own names (`index` and `ilevel_0` give row numbers)
+    and match backticked names loosely (a fullwidth `ｉｎｄｅｘ` header gave
+    row numbers), so a value could come from somewhere other than the column."""
+    disallowed = RecodeRuleError(
+        f"{where} uses something Francis does not allow. Outputs can use column names, numbers, 'quoted text', "
+        "arithmetic, `concat(...)` and these maths functions with one argument each: "
+        f"{', '.join(_FORMULA_MATH_FUNCTIONS)}.")
+    if not _check_expr_safety(formula, allow_math=True):
+        raise disallowed
+    tree, uses = _recode_parts(formula)
+    internal = {}
+    for node, name in uses:
+        if name not in frame.columns:
+            raise RecodeRuleError(f"{where} can't be calculated: there is no column `{name}`.{_RECODE_NAME_HINT}")
+        node.id = internal.setdefault(name, f"_fg_value_{len(internal)}_")
+    columns = frame.loc[:, list(internal)].set_axis(list(internal.values()), axis=1)
+    try:
+        return evaluate_formula(columns, ast.unparse(tree), engine='python')
+    except DisallowedFormula:
+        raise disallowed from None
+    except MemoryError:
+        raise RecodeRuleError(f"Francis ran out of memory calculating {where}.") from None
+    except Exception as e:
+        raise RecodeRuleError(f"{where} can't be calculated: {error_text(e)}.") from e
+
+
+def _concat_label(value):
+    """A value as it appears in a concat label: text exactly as it is ('001'
+    stays '001'), numbers as Arithmetic's Concatenate writes them (1.0 → '1')."""
+    return value if isinstance(value, str) else format_val_for_name(value)
+
+
+def _concat_values(frame, arguments, where):
+    """Two or more arguments joined with '_': text as it is, numbers as their
+    label (1.0 → '1'); missing if any column is missing."""
+    joined, missing = None, np.zeros(len(frame), dtype=bool)
+    for argument in arguments:
+        value = _recode_formula(frame, argument, where)
+        if isinstance(value, pd.Series):
+            missing |= value.isna().to_numpy()
+            value = value.astype(object).map(_concat_label).astype(object)
+        elif not isinstance(value, str):
+            raise RecodeRuleError(f"{where}: {_CONCAT_USAGE}")
+        joined = value if joined is None else joined + '_' + value
+    if isinstance(joined, str):
+        return joined
+    return joined.mask(missing)
+
+
+def _text_from_calculation(frame, formula, where):
+    """The error for a calculation (not a column copy, quoted text or concat)
+    that gives text: on columns read as text, `+` joins '120' and '5' into
+    '1205', which later reads as the number 1205."""
+    text = [name for name in _recode_columns(formula) if frame[name].dtype == object]
+    if not text:
+        return RecodeRuleError(f"{where} gives text. Use `concat(...)` or 'quoted text' for text outputs.")
+    quoted = [f"`{name}`" for name in text]
+    listed = quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+    return RecodeRuleError(
+        f"{where} gives text instead of numbers: {listed} {'is' if len(text) == 1 else 'are'} read as text "
+        "because some trials hold text rather than a number, and on text `+` joins the values instead of "
+        "adding them. To add numbers stored this way, use a New Column — Arithmetic block, which reads the "
+        "numbers and leaves the text blank. To join text, use `concat(...)`.")
+
+
+def recode_calculation(frame, formula, label):
+    """A calculated output, evaluated on the rows it is assigned to (frame):
+    a NumPy array of numbers or of text (object), one value per row."""
+    where = f"{label} (`{formula}`)"
+    arguments = _concat_arguments(formula, where)
+    values = (_recode_formula(frame, formula, where) if arguments is None
+              else _concat_values(frame, arguments, where))
+    if isinstance(values, (str, int, float, np.integer, np.floating)) and not isinstance(values, (bool, np.bool_)):
+        values = pd.Series(values, index=frame.index,     # e.g. `'none'`: the same value on every row
+                           dtype=object if isinstance(values, str) else None)
+    if isinstance(values, (bool, np.bool_)) or (isinstance(values, pd.Series) and values.dtype.kind == 'b'):
+        raise RecodeRuleError(f"{where} gives True/False. Put comparisons in the rule's condition.")
+    if not isinstance(values, pd.Series) or values.dtype.kind not in 'iufO' or len(values) != len(frame):
+        raise RecodeRuleError(f"{where} doesn't give one number or text value per row.")
+    if not isinstance(values.dtype, np.dtype):  # a pandas extension dtype: text ('string', pandas 3's 'str') or e.g. Int64
+        values = (values.astype(object).where(values.notna(), np.nan) if values.dtype.kind == 'O'
+                  else values.astype('float64'))
+    if values.dtype == object and arguments is None:
+        body = _recode_parts(formula)[0].body
+        if not (isinstance(body, ast.Name) or (isinstance(body, ast.Constant) and isinstance(body.value, str))):
+            raise _text_from_calculation(frame, formula, where)
+    return values.to_numpy()
+
+
+def _recode_number_dtype(values):
+    dtype = pd.Series(values).dtype
+    if dtype.kind not in 'iuf' or (
+        dtype.kind == 'f' and any(isinstance(value, np.integer) and int(float(value)) != int(value)
+                                 for value in values)
+    ):
+        raise ValueError("The configured numbers cannot share a column without losing integer precision.")
+    return dtype
+
+
 def apply_conditional_column(df, cfg, warn=None):  # stlite
     """Evaluate ordered rules and assign output values to a new column.
     Rules are (condition_str, output_value) pairs; first match wins.
-    Rows matching no rule receive the default value."""
+    Rows matching no rule receive the default (Otherwise) value. With Numbers
+    and calculations ('Number'), an output may also be a column name, a
+    calculation, concat(...) or 'quoted text', evaluated only on the rows it
+    receives; Labels ('Text') are used exactly as typed."""
     warn = warn or st.warning  # stlite: cache/replay preprocessing messages
     new_col  = cfg.get('new_col_name', '').strip()
     rules    = cfg.get('rules', [])
@@ -1555,27 +1805,23 @@ def apply_conditional_column(df, cfg, warn=None):  # stlite
     if not new_col:
         return df
 
-    dtype = object
-    if cfg.get('output_type') == 'Number':
-        default = parse_recode_number(default, 'The default value')
-        rules = [(condition, parse_recode_number(value, f"The output for `{condition}`"))
+    number = cfg.get('output_type') == 'Number'
+    if number:
+        default = recode_number_output(default, 'The Otherwise value')
+        rules = [(condition, recode_number_output(value, f"The output for `{condition.strip()}`"))
                  for condition, value in rules]
-        values = [default, *(value for _, value in rules)]
-        dtype = pd.Series(values).dtype
-        if dtype.kind not in 'iuf' or (
-            dtype.kind == 'f' and any(isinstance(value, np.integer) and int(float(value)) != int(value)
-                                     for value in values)
-        ):
-            raise ValueError("The configured numbers cannot share a column without losing integer precision.")
+        outputs = [default, *(value for _, value in rules)]
+        fixed = [value for value in outputs if not isinstance(value, RecodeCalculation)]
+        dtype = _recode_number_dtype(fixed) if fixed else None
     else:
         default = str(default)
         rules = [(condition, str(value)) for condition, value in rules]
+        dtype = object
 
     df_out = df.copy(deep=False)  # stlite: copy-on-write
-    result = pd.Series(default, index=df_out.index, dtype=dtype)
-
-    # Apply in reverse so the first rule in the list has highest priority
-    for cond_str, out_val in reversed(list(rules)):
+    unassigned = np.ones(len(df_out), dtype=bool)
+    assignments = []   # (row mask, output, label), in rule order
+    for cond_str, out_val in rules:
         cond_str = cond_str.strip()
         if not cond_str:
             continue
@@ -1590,9 +1836,64 @@ def apply_conditional_column(df, cfg, warn=None):  # stlite
             raise RecodeRuleError(f"Francis ran out of memory applying the rule `{cond_str}`.") from None
         except Exception as e:
             raise RecodeRuleError(f"The rule `{cond_str}` can't be applied: {error_text(e)}") from e
-        result.loc[matched_idx] = out_val
+        # Every row carrying a matched label (as .loc assignment did), first match wins.
+        matched = np.zeros(len(df_out), dtype=bool)
+        matched[df_out.index.get_indexer_for(matched_idx)] = True
+        rows = matched & unassigned
+        unassigned &= ~matched
+        assignments.append((rows, out_val, f"The output for `{cond_str}`", matched.any()))
+    assignments.append((unassigned, default, 'The Otherwise value', False))
 
-    df_out[new_col] = result
+    def unused_note(label, condition_matches):
+        # Outputs no trial receives are still checked, so the settings work with other files too.
+        if label == 'The Otherwise value':
+            what = "No trial gets the Otherwise value in the current data"
+        elif condition_matches:
+            what = ("No trial gets this rule's output in the current data: the trials matching its condition "
+                    "are all taken by earlier rules")
+        else:
+            what = "This rule matches no trials in the current data"
+        return f" {what}, but Francis still checks the output so the settings work with other files."
+
+    pieces, numbers, texts = [], [], []   # numbers / texts: (output as written, whether any row gets it)
+    for rows, out_val, label, condition_matches in assignments:
+        written = out_val
+        if isinstance(out_val, RecodeCalculation):
+            try:
+                out_val = recode_calculation(df_out[rows], out_val, label)
+            except RecodeRuleError as error:
+                if rows.any():
+                    raise
+                raise RecodeRuleError(f"{error}{unused_note(label, condition_matches)}") from error
+            (texts if out_val.dtype == object else numbers).append((written, rows.any()))
+        elif number and not pd.isna(out_val):
+            numbers.append((written, rows.any()))
+        pieces.append((rows, out_val))
+
+    calculated = [values for _, values in pieces if isinstance(values, np.ndarray)]
+    if numbers and texts:
+        (number_out, number_used), (text_out, text_used) = numbers[0], texts[0]
+        unused = next((out for out, used in [(text_out, text_used), (number_out, number_used)] if not used), None)
+        raise RecodeRuleError(
+            f"Its outputs give both numbers (e.g. `{number_out}`) and text (e.g. `{text_out}`), which can't "
+            "share a column. Make every output give numbers, or every output give text."
+            + ("" if unused is None else f" `{unused}` goes to no trial in the current data, but Francis still "
+               "checks it so the settings work with other files."))
+    if texts:
+        dtype = object
+    elif calculated:
+        dtype = np.result_type(*([dtype] if dtype is not None else []), *(values.dtype for values in calculated))
+        if dtype.kind == 'f' and (any(
+                values.dtype.kind in 'iu' and np.any(values.astype(dtype).astype(values.dtype) != values)
+                for values in calculated) or any(
+                isinstance(value, np.integer) and int(float(value)) != int(value) for value in fixed)):
+            raise ValueError("The calculated and configured numbers cannot share a column without losing "
+                             "integer precision.")
+    # The rules and the default together cover every row.
+    values = np.empty(len(df_out), dtype=dtype)
+    for rows, out_val in pieces:
+        values[rows] = out_val
+    df_out[new_col] = pd.Series(values, index=df_out.index, dtype=dtype)
     return df_out
 
 # ==========================================
@@ -3400,6 +3701,10 @@ def preprocess_cached(df_row_filtered, loop_cols_to_filter, actual_group_col,
                 except ValueError as error:
                     recode_errors[b_id] = ("number", str(error))
                 else:
+                    # Fixed Number outputs are finite, so any infinity came from
+                    # a calculation, on the rows its rule assigned.
+                    if cfg['output_type'] == 'Number' and (counts := infinity_counts(current_df[new_col])):
+                        cfg['infinity_counts'] = formula_infinities[b_id] = counts
                     preprocessing_report.append(cfg)
 
         elif block_type == "New Column — Custom Formula":
@@ -3413,25 +3718,13 @@ def preprocess_cached(df_row_filtered, loop_cols_to_filter, actual_group_col,
                     "formula": formula,
                 }
                 try:
-                    if not _check_expr_safety(formula, allow_math=True):
-                        raise ValueError(
-                            "Formula contains disallowed syntax or an oversized constant expression. "
-                            "Use column names, operators, and one argument per maths function "
-                            f"({', '.join(_FORMULA_MATH_FUNCTIONS)})."
-                        )
-                    # stlite: engine=None (pandas' default) instead of 'numexpr': Pyodide has no
-                    # numexpr, so pandas uses its pure-Python engine. Safety never came from
-                    # the engine but from _check_expr_safety above.
-                    current_df[new_col] = current_df.eval(formula, engine=None, local_dict={})
+                    current_df[new_col] = evaluate_formula(current_df, formula)
                 except Exception as e:
                     st.session_state[err_key] = str(e) or type(e).__name__
                 else:
                     st.session_state[err_key] = None
-                    values = current_df[new_col]
-                    positive = int(values.isin([np.inf]).sum())
-                    negative = int(values.isin([-np.inf]).sum())
-                    if positive or negative:
-                        cfg['infinity_counts'] = formula_infinities[b_id] = (positive, negative)
+                    if counts := infinity_counts(current_df[new_col]):
+                        cfg['infinity_counts'] = formula_infinities[b_id] = counts
                     preprocessing_report.append(cfg)
             else:
                 st.session_state.pop(f"_formula_err_{b_id}", None)
@@ -4852,10 +5145,11 @@ with tab_trans:
                     "in later blocks and in the analysis tabs."
                 ),
                 "New Column — Recode Values": (
-                    "Create a new column by assigning values based on conditions. Define one or "
-                    "more rules — each pairs a filter expression with an output value. Rules are "
+                    "Create a new column by assigning values based on conditions. Each rule reads "
+                    "*If* (a filter expression) → *Then* (what the new column gets). Rules are "
                     "evaluated in order and the first matching rule wins. Rows matching no rule "
-                    "receive the default value."
+                    "get the *Otherwise* value. With **Numbers and calculations**, an output can also "
+                    "take values from columns, such as `score`, `5 - score` or `concat(C, D)`."
                 ),
                 "Missing Data Removal": (
                     "Remove entire trials (rows) where a selected column contains a missing "
@@ -4960,27 +5254,31 @@ with tab_trans:
                               help="Name for the new column. Avoid spaces.")
                 output_type_key = f"tr_cond_output_type_{block_id}"
                 ensure_choice(output_type_key, ['Text', 'Number'], 'Text')
+                # The saved values stay 'Text' / 'Number', so settings files keep working.
                 st.selectbox(
-                    "Output type", ['Text', 'Number'], key=output_type_key,
-                    help="Text keeps labels as entered, including leading zeros. Choose Number for scores or "
-                         "calculations. A numeric filter like `score == 1` matches Number output. "
-                         "For Text output, use `score == '1'`. In Number mode, blank outputs are missing values."
+                    "Output values", ['Text', 'Number'], key=output_type_key,
+                    format_func=RECODE_OUTPUT_MODES.get, help=RECODE_OUTPUT_HELP,
                 )
+                numbers_mode = st.session_state[output_type_key] == 'Number'
+                st.caption(RECODE_OUTPUT_CAPTIONS[st.session_state[output_type_key]])
                 if recode_error := _pipeline['recode_errors'].get(block_id):
                     kind, error = recode_error
-                    issue = (f"Preprocessing block {idx + 1} has an invalid Number output. {error}"
+                    issue = (f"Preprocessing block {idx + 1} has an invalid output. {error}"
                              if kind == "number" else
                              f"Preprocessing block {idx + 1} can't create its column. {error} "
                              "The analysis waits until the rule is corrected.")
                     preprocessing_issues.append(issue)
                     st.warning(issue)
+                elif counts := _pipeline['formula_infinities'].get(block_id):
+                    st.warning(formula_infinity_message(*counts, RECODE_INFINITY_SOURCE)
+                               + " Infinite values can affect later calculations.")
 
                 st.markdown("**Rules** *(evaluated in order — first match wins)*")
                 rule_ids = st.session_state[k_rules]
                 if rule_ids:
                     hc1, hc2, hc3 = st.columns([4, 3, 1])
-                    hc1.caption("Condition (filter expression)")
-                    hc2.caption("Output value")
+                    hc1.caption("If (condition)")
+                    hc2.caption("Then (value or calculation)" if numbers_mode else "Then (label)")
                 for rule_id in rule_ids:
                     k_cond = f"tr_cond_cond_{rule_id}"
                     k_val  = f"tr_cond_val_{rule_id}"
@@ -4990,12 +5288,12 @@ with tab_trans:
                         st.session_state[k_val] = ""
                     rc1, rc2, rc3 = st.columns([4, 3, 1])
                     with rc1:
-                        st.text_input("Condition", key=k_cond,
+                        st.text_input("If", key=k_cond,
                                       placeholder="e.g. task == prev_task",
                                       label_visibility="collapsed")
                     with rc2:
-                        st.text_input("Value", key=k_val,
-                                      placeholder="e.g. repeat",
+                        st.text_input("Then", key=k_val,
+                                      placeholder="e.g. 5 - score" if numbers_mode else "e.g. repeat",
                                       label_visibility="collapsed")
                     with rc3:
                         st.button("✕", key=f"tr_cond_rm_{rule_id}",
@@ -5007,9 +5305,10 @@ with tab_trans:
 
                 st.button("＋ Add Rule", key=f"tr_cond_add_{block_id}",
                           on_click=add_cond_rule, args=(block_id,))
-                st.text_input("Default value (if no rule matches)", key=k_default,
-                              placeholder="e.g. switch",
-                              help="Value assigned to every row that does not match any rule above.")
+                st.text_input("Otherwise (if no rule matches)", key=k_default,
+                              placeholder="e.g. score" if numbers_mode else "e.g. switch",
+                              help="Value assigned to every row that does not match any rule above. "
+                                   "With Numbers and calculations it can also come from columns, e.g. `score`.")
 
 
             # ── CUSTOM FORMULA ────────────────────────────────────────────
