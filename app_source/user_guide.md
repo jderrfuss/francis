@@ -243,7 +243,7 @@ Francis trims leading and trailing whitespace when you edit an Arithmetic output
 
 | Operator | Inputs needed | Notes |
 |---|---|---|
-| **Concatenate (A_B)** | Column A, Column B | Joins the values from two columns into a single text label, separated by an underscore. |
+| **Concatenate (A_B)** | Column A, Column B | Joins the values from two columns into a single text label, separated by an underscore. Text is kept exactly (`001` stays `001`, so `001` and `1` stay different labels); numbers are written without a trailing `.0` (`1.0` is written `1`). |
 | **Ratio (A / B)** | Column A, Column B | Divides A by B. |
 | **Multiplication (A × B)** | Column A, Column B | Multiplies A by B. |
 | **Sum (A + B)** | Column A, Column B | Adds A and B. |
@@ -285,7 +285,7 @@ Creates a new column by assigning values based on conditions. Each rule reads **
 | A number, or blank | `1`, `0.5`, *(blank)* | that number; blank is a missing value |
 | A column name | `score` | the value of that column in the same trial |
 | A calculation | `5 - score`, `rt * 1000`, `log(rt)` | numbers, using the same syntax and maths functions as **Custom Formula** |
-| `concat(...)` | `concat(C, D)` | text: the values joined with `_`. Text is kept exactly (`001` stays `001`); numbers are written as in the Arithmetic block's Concatenate (`1.0` is written `1`) |
+| `concat(...)` | `concat(C, D)` | text: the values joined with `_`, as in the Arithmetic block's Concatenate: text is kept exactly (`001` stays `001`); numbers are written without a trailing `.0` (`1.0` is written `1`) |
 | Text in quotes | `'none'` | that text |
 
 Each output is worked out only on the trials its rule assigns (the first matching rule still wins), so `log(rt)` on a rule such as `rt > 0` never sees the other trials. Column copies, `concat` and calculations such as `5 - score` give a blank where an input is blank: `5 - score` is blank where `score` is blank, and `concat(C, D)` is blank where `C` or `D` is. (A few calculations give a value even then, e.g. a power of zero, `score ** 0`, is always 1.) Here, a word without quotes is always a column name, so `repeat` on its own names a column; write `'repeat'` or choose Labels instead. A column holds either numbers or text, so all outputs in a block must give numbers (numbers, column names with numbers, calculations), or all must give text (`concat`, quoted text, column names with text); blanks fit either. If a calculation produces infinite values, the block and settings report show how many. `concat` must be the whole output (not part of a calculation). Because it joins with `_`, values that already contain `_` can give the same label for different pairs (`A_B` + `C` and `A` + `B_C` both give `A_B_C`).
@@ -398,6 +398,8 @@ The new column is immediately available in later preprocessing blocks and in the
 | Rounding down or up | `floor(x)` rounds toward −∞. `ceil(x)` rounds toward +∞. |
 | Maths functions for values near zero | `log1p(x)` computes `log(1 + x)`. `expm1(x)` computes `exp(x) - 1`. Both retain precision when `x` is close to zero. |
 
+Every name in a formula must be a column of your data (`inf` is infinity). A formula calculates numbers or `True`/`False`; a calculation that gives text stops the block. This matters when a column holds text in some trials (e.g. `timeout`): Francis then reads the whole column as text, and on text `+` would join `120` and `5` into `1205`. Use a **New Column — Arithmetic** block to add such columns (it reads the numbers and leaves the text blank), or its **Concatenate** to join text. A formula that is just a column name copies the column, text included. Comparing a column read as text with `<`, `>`, `<=` or `>=` stops too (see the Trial Filter section).
+
 In Custom Formula, `log(x)` and `log10(x)` produce negative infinity (`-inf`) for zero inputs and a missing value (`NaN`) for negative inputs. The Arithmetic log operators leave zero inputs blank. Custom Formula keeps infinite values as calculated and shows a count of positive and negative infinities in the block and settings report. These values can carry through to analysis results.
 
 > **Column names with dots:** Francis converts all dots in PsychoPy column names to underscores when loading your files. So `resp.rt` becomes `resp_rt`, and `key_resp.corr` becomes `key_resp_corr`. Use the underscore form in your formula. The block displays a reminder of this.
@@ -489,7 +491,7 @@ Choose the column to summarise (typically an RT column). The **Show only RT colu
 ### Exclude Trials from Analysis
 
 **Exclude Error Trials**
-Tick this to analyse correct trials only. Francis removes trials whose value in the accuracy column is 0, using the PsychoPy accuracy column that matches the dependent variable (for example `key_resp_corr` for `key_resp_rt`). This is exactly the same as adding `key_resp_corr != 0` to the trial filter. It is a shortcut for PsychoPy data, available when the dependent variable ends in `_rt` and a matching `_corr` column exists. For data from other software, use the trial filter instead, e.g. `accuracy == 1` (with your accuracy column's name). It is off by default, and configurations saved before it existed load with it off.
+Tick this to analyse correct trials only. Francis removes trials whose value in the accuracy column is 0, using the PsychoPy accuracy column that matches the dependent variable (for example `key_resp_corr` for `key_resp_rt`). This is the same as adding `key_resp_corr != 0` to the trial filter, except that a 0 stored as text (e.g. `0` or `0.0`) is removed too (when some trials hold text in the accuracy column, e.g. on practice trials, Francis reads the column as text). It is a shortcut for PsychoPy data, available when the dependent variable ends in `_rt` and a matching `_corr` column exists. For data from other software, use the trial filter instead, e.g. `accuracy == 1` (with your accuracy column's name). It is off by default, and configurations saved before it existed load with it off.
 
 **Trial Filter**
 A pandas query expression applied within each condition, after all global and preprocessing filters. Use this to restrict the analysis to specific trials. If **Exclude Error Trials** is ticked, a trial must pass both. Francis applies the filter to each participant's trials separately (to each file's when files aren't merged), so one participant's data never changes another's result — see [How Francis applies a filter](#how-francis-applies-a-filter).
@@ -747,6 +749,10 @@ The condition list, the "matches no trials" check, the summary below the filter,
 
 **Checked before the calculation.** Only two things are checked as you type: that the filter is a valid expression (e.g. no `rt >` or `rt = 1`), and that it uses only the allowed elements listed above. Francis follows Python's grammar, which is slightly stricter than pandas': write `(score > 0) and not flag`, not `(score > 0) & not flag`. Comments (`#` and what follows) are not allowed; a `#` inside quoted text, as in `label == "#1"`, is fine. Everything else — whether the columns exist, whether the values can be compared — is decided by applying the filter to the data.
 
+**Names are columns.** Every name in a filter must be a column of your data; `inf` means infinity. Names that pandas itself provides, such as `index` (the row numbers after Francis combines the files, which run on across participants) or `columns`, are not available. A filter must give `True` or `False` for each trial: write `key_resp_corr == 1`, not just `key_resp_corr`.
+
+**Numbers stored as text.** If a column holds text in some trials (e.g. `timeout`), Francis reads the whole column as text. Text is compared alphabetically, so `rt_ms > limit` would find `'1000'` smaller than `'250'`. A filter that compares such text values with `<`, `>`, `<=` or `>=` (including numbers written with separators, such as `10,000` or `9,5`) therefore can't be applied, and the block names the columns. Equality (`==`, `!=`) and `in` work as before, and words or dates (`session_date >= '2026-01-01'`) still compare alphabetically. To compare the numbers, make a numeric column with a **New Column — Arithmetic** block, which reads the numbers and leaves the text blank (for two columns, **Difference (A − B)**, then filter the new column with `> 0`). Recode conditions and Custom Formula follow the same rules.
+
 **When nothing is selected.** A filter that selects no trials for anyone stops the analysis, and so does a grouped block that ends up with no conditions at all, so a block never silently drops out of the results. For a block without grouping, a participant whose trials the filter selects none of simply gets a 0 (Counts) or a blank result. If **Exclude trials with no response** leaves no trials at all, the block says so and its results are blank; that doesn't stop the analysis.
 
 **When a filter can't be applied.** If a filter can't be applied to the trials of any participant who has trials for a condition, Francis doesn't prepare a new ZIP: the block or the sidebar names the tab, block, condition, filter and pandas' error message. The previous ZIP, if any, stays available and is labelled as coming from the earlier run. If the filter fails for some participants only, the other results are calculated as usual; the affected cells are left empty, the sidebar lists the participants, and `settings_report.md` gets a section **Filter Evaluations That Failed** with each participant's error. This also applies to the filter used for Global outlier bounds and to the numerator of a proportion. The trial summary after a preview leaves out participants whose filter failed and says how many.
@@ -762,6 +768,8 @@ The condition list, the "matches no trials" check, the summary below the filter,
 |---|---|
 | `condition = 'switch'` (one `=`) | `condition == 'switch'` (two `==`) |
 | `block = 1 or 2` | `block == 1 or block == 2` or `block in [1, 2]` |
+| `key_resp_corr` (a column of 0 and 1) | `key_resp_corr == 1` |
+| `participant >= '10'` (a quoted number) | a number without quotes, on a numeric column: `participant >= 10` |
 
 ---
 

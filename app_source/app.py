@@ -61,7 +61,9 @@ import gc  # stlite: release obsolete datasets before another upload
 import copy  # stlite: preserve setup while a replacement decision is pending
 from analysis_engine import (  # stlite: fast analysis
     NO_DV, analyze_vectorised_steps, AnalysisUnits, FilterOutcomes, select_units_steps, query_unit, unit_keep_values,
-    condition_rows, error_text, unit_frame, SELECTED, EMPTY, SKIPPED, FAILED, UNDECIDED, STAGE_LABELS)
+    condition_rows, error_text, unit_frame, SELECTED, EMPTY, SKIPPED, FAILED, UNDECIDED, STAGE_LABELS,
+    BACKTICK_RE, parse_expression, expression_names, is_infinity, is_text_dtype, text_columns_listed,
+    text_ordering_issue, query_frame)
 
 # stlite: shallow frames isolate writes without eagerly copying every column.
 # pandas 3 always works this way and deprecates the option.
@@ -920,7 +922,7 @@ _FORMULA_MATH_FUNCTIONS = {
 # structure for validation.
 # Quote-aware, like pandas' own tokenizer: a backtick inside a quoted text value
 # (label == "`go`") is part of the text, not the start of a column name.
-_BACKTICK_RE = re.compile(r"""('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")|`[^`]*`""")
+_BACKTICK_RE = BACKTICK_RE   # defined in analysis_engine, which checks the names in filters
 
 
 def _without_backticks(expr):
@@ -1292,6 +1294,57 @@ def evaluate_formula(frame, formula, engine=None):
     return frame.eval(formula, engine=engine, local_dict={})
 
 
+class FormulaError(ValueError):
+    """A Custom Formula that can't be applied (its message is shown as it is)."""
+
+
+def _gives_text(values):
+    if isinstance(values, str):
+        return True
+    if isinstance(values, pd.Series) and is_text_dtype(values.dtype):
+        return not isinstance(values.dtype, np.dtype) or any(isinstance(v, str) for v in values)
+    return False
+
+
+def custom_formula_values(frame, formula):
+    """Custom Formula's new column. Each name is bound to exactly the column of
+    that name, as in Recode's outputs (pandas would also give the row numbers
+    for `index` / `ilevel_0`); a bare `inf` / `Inf` stays infinity. Evaluated
+    with pandas' Python engine, which the browser always uses. A calculation
+    that gives text stops: on columns read as text, `+` joins '120' and '5'
+    into '1205', which later reads as the number 1205. A column copy and
+    quoted text may give text; a calculation giving numbers in a text column
+    (after the text trials were removed) is fine."""
+    if not _check_expr_safety(formula, allow_math=True):
+        return evaluate_formula(frame, formula)   # raises DisallowedFormula
+    tree, placeholders = parse_expression(formula)
+    tree = copy.deepcopy(tree)
+    internal = {}
+    for node, name, backticked in expression_names(tree, placeholders):
+        if is_infinity(name, backticked):
+            continue
+        if name not in frame.columns:
+            raise FormulaError(f"there is no column `{name}`.")
+        node.id = internal.setdefault(name, f"_fg_value_{len(internal)}_")
+    if issue := text_ordering_issue(frame, formula):
+        raise FormulaError(issue)
+    columns = frame.loc[:, list(internal)].set_axis(list(internal.values()), axis=1)
+    values = evaluate_formula(columns, ast.unparse(tree), engine='python')
+    body = tree.body
+    if _gives_text(values) and not (isinstance(body, ast.Name)
+                                    or (isinstance(body, ast.Constant) and isinstance(body.value, str))):
+        text = [name for name in internal if is_text_dtype(frame[name].dtype)]
+        if not text:
+            raise FormulaError("The formula gives text. Custom Formula calculates numbers; to join text, use a "
+                               "New Column — Arithmetic block with Concatenate (A_B).")
+        raise FormulaError(
+            f"The formula gives text instead of numbers: {text_columns_listed(text)}, and on text `+` joins the "
+            "values instead of adding them. To add numbers stored this way, use a New Column — Arithmetic "
+            "block, which reads the numbers and leaves the text blank. To join text, use Arithmetic's "
+            "Concatenate (A_B).")
+    return values
+
+
 def generate_settings_report(settings, rt_configs, err_configs, group_method, part_col, preprocessing_blocks,
                              sum_configs=(), count_configs=()):
     """Generates a Markdown string mirroring the app structure."""
@@ -1459,7 +1512,8 @@ def generate_settings_report(settings, rt_configs, err_configs, group_method, pa
             error_filt = first.get('Error_Filter', '')
             filt = first.get('Text_Filter', first.get('Extra_Logic', '')).strip()
             if error_filt:
-                corr = re.fullmatch(r"`(.+)` != 0", error_filt)
+                corr = (re.fullmatch(r"`(.+)` != 0 and `\1` (?:!= '0'|not in \[.*\])", error_filt)
+                        or re.fullmatch(r"`(.+)` != 0", error_filt))
                 lines.append(f"- Exclude error trials: Yes (trials where `{corr[1]}` is 0)" if corr
                              else f"- Exclude error trials: Yes ({error_filt})")
             lines.append(f"- Trial Filter: `{filt}`" if filt else "- Trial Filter: (None)")
@@ -1556,8 +1610,9 @@ def arithmetic_column(frame, operation, col_a, col_b):
     a = frame[col_a]
     if operation == "Concatenate (A_B)":
         b = frame[col_b]
-        # Missing inputs stay missing instead of becoming the text "nan".
-        return (a.map(format_val_for_name) + "_" + b.map(format_val_for_name)).mask(
+        # Text exactly as it is ('001' and '1' stay apart), numbers as labels
+        # (1.0 → '1'). Missing inputs stay missing instead of becoming "nan".
+        return (a.astype(object).map(_concat_label) + "_" + b.astype(object).map(_concat_label)).mask(
             a.isna() | b.isna()
         )
 
@@ -1706,6 +1761,9 @@ def _recode_formula(frame, formula, where):
         if name not in frame.columns:
             raise RecodeRuleError(f"{where} can't be calculated: there is no column `{name}`.{_RECODE_NAME_HINT}")
         node.id = internal.setdefault(name, f"_fg_value_{len(internal)}_")
+    # e.g. `1 * (rt > limit)` on text; every name here is a column, `inf` too.
+    if issue := text_ordering_issue(frame, formula, infinity=False):
+        raise RecodeRuleError(f"{where} can't be calculated: {issue}")
     columns = frame.loc[:, list(internal)].set_axis(list(internal.values()), axis=1)
     try:
         return evaluate_formula(columns, ast.unparse(tree), engine='python')
@@ -1718,9 +1776,16 @@ def _recode_formula(frame, formula, where):
 
 
 def _concat_label(value):
-    """A value as it appears in a concat label: text exactly as it is ('001'
-    stays '001'), numbers as Arithmetic's Concatenate writes them (1.0 → '1')."""
-    return value if isinstance(value, str) else format_val_for_name(value)
+    """A value as it appears in a joined label (Recode's concat and Arithmetic's
+    Concatenate): text exactly as it is ('001' stays '001'), whole numbers
+    digit for digit (format_val_for_name goes through float, which turned the
+    IDs 1700000000000000001 and …002 into the same label), other numbers as
+    format_val_for_name writes them (1.0 → '1')."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)):
+        return str(int(value))
+    return format_val_for_name(value)
 
 
 def _concat_values(frame, arguments, where):
@@ -1831,7 +1896,7 @@ def apply_conditional_column(df, cfg, warn=None):  # stlite
                 "text, comparisons, arithmetic and lists are allowed; method calls (e.g. `.str.contains`) "
                 "and attribute access are not.")
         try:
-            matched_idx = df_out.query(cond_str, local_dict={}, global_dict={}, engine='python').index
+            matched_idx = query_frame(df_out, cond_str, engine='python').index
         except MemoryError:
             raise RecodeRuleError(f"Francis ran out of memory applying the rule `{cond_str}`.") from None
         except Exception as e:
@@ -2540,7 +2605,8 @@ def first_errors(errors, indices):
     texts = list(dict.fromkeys(errors[i] for i in indices if i in errors))
     if not texts:
         return ""
-    return texts[0] + (f" (and {len(texts) - 1} other error{'s' if len(texts) > 2 else ''})"
+    # The callers end the sentence; Francis's own messages already end with a full stop.
+    return texts[0].removesuffix('.') + (f" (and {len(texts) - 1} other error{'s' if len(texts) > 2 else ''})"
                        if len(texts) > 1 else "")
 
 
@@ -3060,9 +3126,31 @@ def matching_corr_col(dv_col, columns):
     return candidate if candidate in columns else ''
 
 
-def error_trial_filter(corr_col):
-    """Filter equivalent to 'Exclude error trials': keeps trials not coded 0."""
-    return f"`{corr_col}` != 0"
+def text_zeros(column):
+    """The texts in an accuracy column that read as the number 0 ('0' always,
+    and e.g. '0.0', ' 0' when the column holds them), '0' first."""
+    found = set()
+    if isinstance(column, pd.Series) and column.dtype == object:
+        for value in pd.unique(column.to_numpy(dtype=object)):
+            if isinstance(value, str):
+                try:
+                    if float(value) == 0:
+                        found.add(value)
+                except (ValueError, OverflowError):
+                    pass
+    return ['0', *sorted(found - {'0'})]
+
+
+def error_trial_filter(corr_col, column=None):
+    """Filter equivalent to 'Exclude error trials': keeps trials not coded 0,
+    as a number or as text. An accuracy column with text on some trials (e.g.
+    a marker on practice rows) is read as text, and '0' != 0 would keep its
+    error trials; column (the data's accuracy column) supplies other spellings
+    of 0 such as '0.0'."""
+    zeros = text_zeros(column)
+    if zeros == ['0']:
+        return f"`{corr_col}` != 0 and `{corr_col}` != '0'"
+    return f"`{corr_col}` != 0 and `{corr_col}` not in [{', '.join(repr(z) for z in zeros)}]"
 
 
 def combine_filters(*expressions):
@@ -3718,7 +3806,7 @@ def preprocess_cached(df_row_filtered, loop_cols_to_filter, actual_group_col,
                     "formula": formula,
                 }
                 try:
-                    current_df[new_col] = evaluate_formula(current_df, formula)
+                    current_df[new_col] = custom_formula_values(current_df, formula)
                 except Exception as e:
                     st.session_state[err_key] = str(e) or type(e).__name__
                 else:
@@ -5625,7 +5713,8 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues, notes):
                 disabled=not corr_col and not st.session_state[err_key],
                 help="Removes trials whose accuracy value is 0, using the PsychoPy accuracy column that "
                      "matches the dependent variable (e.g. `key_resp_corr` for `key_resp_rt`). "
-                     "Equivalent to adding `key_resp_corr != 0` to the trial filter."
+                     "Equivalent to adding `key_resp_corr != 0` to the trial filter; a 0 stored as text "
+                     "(when some trials hold text in that column) is removed too."
             )
             if corr_col:
                 st.caption(f"Removes trials where `{corr_col}` is 0.")
@@ -5633,7 +5722,8 @@ def summary_block(spec, idx, block_id, name_tracker, configs, issues, notes):
                 st.caption("PsychoPy shortcut: available when the dependent variable ends in `_rt` and a "
                            "matching `_corr` column exists (e.g. `key_resp_rt` and `key_resp_corr`). For "
                            "other data, use the trial filter below, e.g. `accuracy == 1`.")
-            error_filt = error_trial_filter(corr_col) if exclude_errors and corr_col else ''
+            error_filt = (error_trial_filter(corr_col, df_main_process.get(corr_col))
+                          if exclude_errors and corr_col else '')
         extra_filt = st.text_area(
             "Use Pandas query syntax to filter trials",
             key=f"{p}_filt_txt_{block_id}",

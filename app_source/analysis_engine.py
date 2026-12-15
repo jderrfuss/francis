@@ -9,6 +9,12 @@ Copyright (C) 2026 Jan Derrfuss. SPDX-License-Identifier: AGPL-3.0-or-later.
 """
 import ast
 from collections.abc import MutableMapping
+import copy
+import functools
+import io
+import re
+import tokenize
+import unicodedata
 
 import numpy as np
 import pandas as pd
@@ -117,19 +123,350 @@ class DisallowedExpression(ValueError):
         self.expression = expression
 
 
+class ExpressionError(ValueError):
+    """A user expression that Francis stops with its own message (shown as it
+    is): a name that isn't a column, text ordered as text, or a filter that
+    gives numbers instead of True/False."""
+
+
 def error_text(error):
     """pandas' error, as shown to the user: 'TypeError: message'."""
-    if isinstance(error, DisallowedExpression):
+    if isinstance(error, (DisallowedExpression, ExpressionError)):
         return str(error)
     message = " ".join(str(error).split())
     return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
+# ---------------------------------------------------------------------------
+# What a user expression refers to
+# ---------------------------------------------------------------------------
+# pandas resolves a name in an expression to a column, but also to its own
+# names: `index` and `ilevel_0` give the row labels (after collation, row
+# numbers across all participants), `columns` the column names. A backticked
+# name is looked up by its cleaned form, so `2back` can give a column called
+# BACKTICK_QUOTED_STRING_2back and a fullwidth `ｉｎｄｅｘ` header the row labels.
+# Every name in a filter, Custom Formula or Recode rule must therefore be the
+# column of exactly that name; only bare `inf` / `Inf` (infinity) are allowed
+# besides, as pandas always reads them as infinity.
+
+# Backtick-quoted column names (e.g. `2back`), quote-aware like pandas' own
+# tokenizer: a backtick inside a quoted text value (label == "`go`") is part
+# of the text, not the start of a column name.
+BACKTICK_RE = re.compile(r"""('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")|`[^`]*`""")
+INFINITY_NAMES = ('inf', 'Inf')
+
+
+def _pandas_booleans(text):
+    """text with `&` / `|` written `and` / `or`, as pandas' parser rewrites
+    them before parsing: `rt > limit & trial > 0` is (rt > limit) and
+    (trial > 0) to pandas, not rt > (limit & trial) > 0 as in Python."""
+    if '&' not in text and '|' not in text:
+        return text
+    try:
+        tokens = [(tokenize.NAME, {'&': 'and', '|': 'or'}[tok.string])
+                  if tok.type == tokenize.OP and tok.string in ('&', '|') else (tok.type, tok.string)
+                  for tok in tokenize.generate_tokens(io.StringIO(text).readline)]
+        return tokenize.untokenize(tokens)
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        return text   # unreadable: ast.parse reports it
+
+
+@functools.lru_cache(maxsize=512)
+def parse_expression(expression):
+    """(parsed expression, {placeholder: backticked column name}), read as
+    pandas reads it (`&` / `|` as `and` / `or`). Each backticked name becomes
+    an identifier that occurs nowhere in the text, even after Python's NFKC
+    normalisation of names. Raises SyntaxError / ValueError for text that
+    doesn't parse. Callers must not change the tree."""
+    backticked = []
+    prefix, text = '_fg_col_', unicodedata.normalize('NFKC', expression)
+    while prefix in text:
+        prefix += 'x'
+
+    def placeholder(match):
+        if match.group(1):
+            return match.group(1)
+        backticked.append(match.group(0)[1:-1])
+        return f"{prefix}{len(backticked) - 1}_"
+    tree = ast.parse(_pandas_booleans(BACKTICK_RE.sub(placeholder, expression)), mode='eval')
+    return tree, {f"{prefix}{i}_": name for i, name in enumerate(backticked)}
+
+
+def expression_names(tree, placeholders):
+    """(Name node, column name, backticked) for each name used as a value
+    (not the maths functions a formula calls)."""
+    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and id(node) not in called:
+            if node.id in placeholders:
+                yield node, placeholders[node.id], True
+            else:
+                yield node, node.id, False
+
+
+def is_infinity(name, backticked):
+    return not backticked and name in INFINITY_NAMES
+
+
+@functools.lru_cache(maxsize=16)
+def _pandas_columns(labels):
+    """The column pandas gives for each name it looks up (DataFrame.eval's
+    cleaned column resolvers: integer labels skipped, later columns win)."""
+    return {clean_column_name(k): k for k in labels if not isinstance(k, int)}
+
+
+def name_issue(columns, expression):
+    """Why the expression can't be evaluated on columns, or None: a name that
+    isn't a column, or a column that pandas would not give for its name."""
+    try:
+        tree, placeholders = parse_expression(expression)
+    except (SyntaxError, ValueError):
+        return None   # pandas reports it
+    pandas_columns = None
+    for _, name, backticked in expression_names(tree, placeholders):
+        if is_infinity(name, backticked):
+            continue
+        if name not in columns:
+            return f"there is no column `{name}`."
+        if pandas_columns is None:
+            pandas_columns = _pandas_columns(tuple(columns))
+        key = unicodedata.normalize('NFKC', clean_column_name(name)) if backticked else name
+        # pandas reads `inf` as infinity even when backticked and a column has that name.
+        given = None if key in INFINITY_NAMES else pandas_columns.get(key)
+        if not (isinstance(given, str) and given == name):
+            other = ("infinity. Rename the column" if key in INFINITY_NAMES
+                     else f"the column `{given}`. Rename one of the two columns" if given is not None
+                     else "something other than this column. Rename the column (letters, digits and "
+                          "underscores are safe)")
+            return f"the column `{name}` can't be used in an expression: pandas would read `{name}` as {other}."
+    return None
+
+
+# Ordering text: Python compares text alphabetically, so on a column read as
+# text (some trials hold text instead of a number) `rt > limit` compares
+# '1000' > '250' (False) and `participant >= '10'` selects '9'. Ordering is
+# stopped where both sides are text and either looks like a number (also
+# with one decimal comma or thousands grouping: '9,5', '10,000',
+# '1.234.567'); words, ISO dates and version labels ('2025.2.1') still order
+# alphabetically. Checked on the rows the expression is evaluated on: after
+# timeout trials are excluded, a column read as text may hold only numbers,
+# and ordering them is correct.
+_ORDERING = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+_NUMBER_TEXT = re.compile(r'\s*[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d{1,3}(?:\.\d{3})+(?:,\d*)?'
+                          r'|\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?\s*')
+NOT_TEXT, TEXT, NUMBER_TEXT = 0, 1, 2
+
+
+def is_text_dtype(dtype):
+    """object (text as Francis reads it) or a pandas text extension dtype."""
+    return getattr(dtype, 'kind', None) in ('O', 'S', 'U')
+
+
+def _may_be_text(node, frame, placeholders, infinity):
+    """Whether an operand can give text on frame (cheap, from the dtypes)."""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str)
+    if isinstance(node, ast.Name):
+        name = placeholders.get(node.id, node.id)
+        if (infinity and is_infinity(name, node.id in placeholders)) or name not in frame.columns:
+            return False
+        column = frame[name]
+        return isinstance(column, pd.Series) and is_text_dtype(column.dtype)
+    if isinstance(node, ast.BinOp):
+        return (_may_be_text(node.left, frame, placeholders, infinity)
+                or _may_be_text(node.right, frame, placeholders, infinity))
+    if isinstance(node, (ast.List, ast.Tuple)):   # per-trial values, e.g. rt > ['250', '300']
+        return any(_may_be_text(elt, frame, placeholders, infinity) for elt in node.elts)
+    return False   # comparisons, and/or/not, maths functions
+
+
+def _operand_values(frame, node, placeholders, infinity):
+    """An operand's values on frame, each name bound to exactly its column
+    (bare inf / Inf the constant if infinity); None if it can't be evaluated
+    (the expression's own evaluation reports why)."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, (ast.List, ast.Tuple)):
+        if not all(isinstance(elt, ast.Constant) for elt in node.elts):
+            return None
+        values = np.empty(len(node.elts), dtype=object)
+        values[:] = [elt.value for elt in node.elts]
+        return values
+    if not frame.columns.is_unique:
+        return None
+    if isinstance(node, ast.Name):
+        return frame[placeholders.get(node.id, node.id)]
+    node = copy.deepcopy(node)
+    internal = {}
+    for name_node, name, backticked in expression_names(node, placeholders):
+        if not (infinity and is_infinity(name, backticked)):
+            if name not in frame.columns:
+                return None
+            name_node.id = internal.setdefault(name, f"_fg_value_{len(internal)}_")
+    columns = frame.loc[:, list(internal)].set_axis(list(internal.values()), axis=1)
+    try:
+        return columns.eval(ast.unparse(node), engine='python', local_dict={}, global_dict={}, target=None)
+    except Exception:
+        return None
+
+
+_TEXT_KINDS = {}   # text -> TEXT / NUMBER_TEXT, shared across participants and filters
+
+
+def _text_kind(value):
+    if not isinstance(value, str):
+        return NOT_TEXT
+    kind = _TEXT_KINDS.get(value)
+    if kind is None:
+        if len(_TEXT_KINDS) >= 100_000:
+            _TEXT_KINDS.clear()
+        kind = _TEXT_KINDS[value] = NUMBER_TEXT if _NUMBER_TEXT.fullmatch(value) else TEXT
+    return kind
+
+
+def _objects(values):
+    """An operand's values as an object array, or None for a single value."""
+    if isinstance(values, pd.Series):
+        return values.to_numpy(dtype=object)
+    if isinstance(values, np.ndarray):
+        return values.astype(object, copy=False)
+    return None
+
+
+def _distinct_kinds(objects):
+    """The kinds of an array's distinct values (each text matched once)."""
+    try:
+        distinct = pd.unique(objects)
+    except TypeError:   # unhashable values
+        distinct = objects
+    return {_text_kind(value) for value in distinct}
+
+
+def _orders_number_text(left, right):
+    """True if some row compares two texts and either looks like a number
+    (rows paired as pandas pairs them; lengths that differ fail in pandas).
+    Decided from the distinct values where possible (a column against one
+    value, or no number-like text on either side)."""
+    left_objects, right_objects = _objects(left), _objects(right)
+    if left_objects is None and right_objects is None:
+        kinds = (_text_kind(left), _text_kind(right))
+        return NOT_TEXT not in kinds and NUMBER_TEXT in kinds
+    if left_objects is None or right_objects is None:
+        value = left if left_objects is None else right
+        objects = right_objects if left_objects is None else left_objects
+        kind = _text_kind(value)
+        if kind == NOT_TEXT:
+            return False
+        kinds = _distinct_kinds(objects)
+        return NUMBER_TEXT in kinds if kind == TEXT else bool(kinds & {TEXT, NUMBER_TEXT})
+    if len(left_objects) != len(right_objects):
+        return False
+    left_kinds, right_kinds = _distinct_kinds(left_objects), _distinct_kinds(right_objects)
+    if NOT_TEXT in left_kinds and len(left_kinds) == 1 or NOT_TEXT in right_kinds and len(right_kinds) == 1:
+        return False
+    if NUMBER_TEXT not in left_kinds | right_kinds:
+        return False
+    return any(_text_kind(a) != NOT_TEXT and _text_kind(b) != NOT_TEXT
+               and NUMBER_TEXT in (_text_kind(a), _text_kind(b))
+               for a, b in zip(left_objects, right_objects))
+
+
+def text_columns_listed(names):
+    quoted = [f"`{name}`" for name in names]
+    listed = quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+    return f"{listed} {'is' if len(names) == 1 else 'are'} read as text because some trials hold text rather than a number"
+
+
+def text_ordering_issue(frame, expression, infinity=True):
+    """Why an ordering in the expression would compare numbers as text on
+    frame's rows, or None. infinity: bare inf / Inf is the constant (as pandas
+    reads it in filters and Custom Formula), not a column (Recode outputs)."""
+    try:
+        tree, placeholders = parse_expression(expression)
+    except (SyntaxError, ValueError):
+        return None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        operands = [node.left, *node.comparators]
+        for op, a, b in zip(node.ops, operands, operands[1:]):
+            if not (isinstance(op, _ORDERING) and _may_be_text(a, frame, placeholders, infinity)
+                    and _may_be_text(b, frame, placeholders, infinity)):
+                continue
+            left = _operand_values(frame, a, placeholders, infinity)
+            right = _operand_values(frame, b, placeholders, infinity)
+            if left is None or right is None or not _orders_number_text(left, right):
+                continue
+            names = list(dict.fromkeys(
+                name for side in (a, b) for _, name, backticked in expression_names(side, placeholders)
+                if not (infinity and is_infinity(name, backticked)) and is_text_dtype(frame[name].dtype)))
+            start = (f"{text_columns_listed(names)}, and on text" if names
+                     else "Quoted numbers are text, and on text")
+            return (f"{start} `<` and `>` compare alphabetically ('1000' comes before '250'). To compare "
+                    "numbers, write them without quotes and compare numeric columns: a New Column — Arithmetic "
+                    "block reads the numbers and leaves the text blank (e.g. Difference (A − B), then filter "
+                    "the new column with `> 0`; for one column of positive numbers such as RTs, "
+                    "Absolute Value (|A|)).")
+    return None
+
+
+def check_expression(frame, expression):
+    """Raise ExpressionError if the expression can't be evaluated on frame as
+    written (see name_issue and text_ordering_issue)."""
+    issue = name_issue(frame.columns, expression) or text_ordering_issue(frame, expression)
+    if issue:
+        raise ExpressionError(issue)
+
+
+NUMBERS_NOT_TRUE_FALSE = ("This gives numbers, not True or False for each trial. Compare with a value instead, "
+                          "e.g. `corr == 1` rather than `corr`.")
+
+
+def _all_numbers(values):
+    values = [v for v in values if not (v is None or (isinstance(v, float) and v != v))]
+    return len(values) > 0 and all(
+        isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_))
+        for v in values)
+
+
+def gives_numbers(result):
+    """True for a number, a column of numbers or a list of numbers (not
+    True/False): pandas' query would read them as row labels."""
+    if isinstance(result, (list, tuple)):
+        return _all_numbers(result)
+    if isinstance(result, np.ndarray):
+        return result.dtype.kind in 'iufc' or (result.dtype == object and _all_numbers(result))
+    if isinstance(result, pd.Series):
+        if result.dtype.kind in 'iufc':
+            return True
+        if result.dtype == object:
+            values = result.dropna()
+            return len(values) > 0 and all(
+                isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_))
+                for v in values)
+        return False
+    return (isinstance(result, (int, float, np.integer, np.floating))
+            and not isinstance(result, (bool, np.bool_)))
+
+
+def query_frame(frame, expression, engine=None):
+    """frame.query(expression) with an isolated scope (no @variables), after
+    check_expression, refusing a result of numbers (row labels to pandas)."""
+    check_expression(frame, expression)
+    result = frame.eval(expression, engine=engine, local_dict={}, global_dict={}, target=None)
+    if gives_numbers(result):
+        raise ExpressionError(NUMBERS_NOT_TRUE_FALSE)
+    try:   # as DataFrame.query selects the rows
+        return frame.loc[result]
+    except ValueError:
+        return frame[result]
 
 
 def query_unit(frame, expression, is_safe):
     """frame.query with an isolated scope (no @variables), as the original."""
     if not is_safe(expression):
         raise DisallowedExpression(expression)
-    return frame.query(expression, local_dict={}, global_dict={})
+    return query_frame(frame, expression)
 
 
 class AnalysisUnits:
@@ -281,10 +618,11 @@ def select_units_steps(df, units, expression, *, is_safe, base=None, cache=None,
     status = np.full(units.n, NOT_REACHED, dtype=np.int8)
     errors = {}
     targets = range(units.n) if only is None else np.flatnonzero(only)
-    if not is_safe(expression):
-        message = error_text(DisallowedExpression(expression))
+    unusable = (error_text(DisallowedExpression(expression)) if not is_safe(expression)
+                else name_issue(df.columns, expression))
+    if unusable:
         for i in targets:
-            status[i], errors[i] = FAILED, message
+            status[i], errors[i] = FAILED, unusable
     else:
         for step, i in enumerate(targets):
             if step % 32 == 0:
@@ -292,8 +630,12 @@ def select_units_steps(df, units, expression, *, is_safe, base=None, cache=None,
             pos = units.positions(i, base)
             sub = unit_frame(df, pos)
             try:
+                if issue := text_ordering_issue(sub, expression):
+                    raise ExpressionError(issue)
                 # What DataFrame.query evaluates before selecting the rows.
                 result = eval_unit(sub, expression, units.column_names)
+                if gives_numbers(result):
+                    raise ExpressionError(NUMBERS_NOT_TRUE_FALSE)
             except MemoryError:
                 raise
             except Exception as error:
@@ -504,7 +846,7 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
     def safe_query(frame, expression):
         if not is_safe(expression):
             raise ValueError("Filter requires legacy error reporting")
-        return frame.query(expression, local_dict={}, global_dict={})
+        return query_frame(frame, expression)
 
     def generated_mask(expression):
         """A Francis-generated condition clause on the whole frame: equality
@@ -530,6 +872,7 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
     def safe_query_eval(expression):
         if not is_safe(expression):
             raise ValueError("Filter requires legacy error reporting")
+        check_expression(df, expression)
         return df.eval(expression, local_dict={}, global_dict={}, target=None)
 
     if not blocks:
@@ -574,8 +917,9 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
         c = code_of.loc[frame.index].to_numpy()
         return c[c >= 0]
 
-    # Filters see the frame as the user's data has it (row labels included:
-    # `index == 0` must mean the original rows); selections are positional.
+    # Filters see the frame as the user's data has it; selections are
+    # positional. (Row labels are not available to filters: `index` must be a
+    # column, see name_issue.)
     def per_unit(expression, base=None, key=None):
         selection = yield from select_units_steps(source_df, units, expression, is_safe=is_safe, base=base,
                                                   cache=cache, key=key)
