@@ -195,7 +195,7 @@ def release_dataset():
         if key in ('_df_raw', '_name_col', '_load_msgs', '_pipeline_cache',
                    '_raw_file_counts', '_export_snapshot', '_export_attempt', '_preproc_snapshot',
                    '_last_parsed_sig', '_current_upload_transition',
-                   '_applied_config_file_id') or key.startswith(('_pp_', '_formula_err_')):
+                   '_applied_config_file_id') or key.startswith(('_pp_', '_formula_err_', '_preview_')):
             st.session_state.pop(key, None)
     # stlite: reruns may retain names in the script namespace as well as state.
     # Drop aliases so an old processed frame/export cannot survive a new parse.
@@ -2227,7 +2227,9 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                     raise  # a run-level failure, never a blank result
                 except Exception as e:
                     row_res[c_name] = np.nan
-                    st.warning(f"⚠️ Unexpected error computing '{c_name}' for '{sub_id}': {type(e).__name__}: {e}")
+                    outcomes.notices.append((
+                        "warning", f"⚠️ Unexpected error computing '{c_name}' for '{sub_id}': "
+                        f"{type(e).__name__}: {e}", None))
 
             elif mode == "Error":
                 try:
@@ -2272,18 +2274,19 @@ def analyze_legacy_steps(df, blocks, group_col, keep_cols, settings, mode="RT", 
                     raise  # a run-level failure, never a blank result
                 except Exception as e:
                     row_res[c_name] = np.nan
-                    st.warning(f"⚠️ Unexpected error computing '{c_name}' for '{sub_id}': {type(e).__name__}: {e}")
+                    outcomes.notices.append((
+                        "warning", f"⚠️ Unexpected error computing '{c_name}' for '{sub_id}': "
+                        f"{type(e).__name__}: {e}", None))
 
         results.append(row_res)
         
     if skipped_items:
-        st.warning(f"⚠️ Outlier rejection skipped for {len(skipped_items)} condition(s) due to insufficient data (N < 4).")
-        with st.expander("See affected conditions (Participant : Condition)"):
-            st.dataframe(pd.DataFrame(skipped_items, columns=["Skipped Conditions"]), hide_index=True)
+        outcomes.notices.append(("warning", f"⚠️ Outlier rejection skipped for {len(skipped_items)} condition(s) "
+                                 "due to insufficient data (N < 4).", skipped_items))
     for col, names in text_outlier_notes.items():
-        st.info(
-            f"ℹ️ Outlier rejection was skipped for {', '.join(names)}: column `{col}` "
-            f"contains text, so all trials with a value were counted.")
+        outcomes.notices.append((
+            "info", f"ℹ️ Outlier rejection was skipped for {', '.join(names)}: column `{col}` "
+            f"contains text, so all trials with a value were counted.", None))
     outcomes.resolve_applicability(df, AnalysisUnits(df, group_col))
 
     return pd.DataFrame(results)
@@ -2319,6 +2322,7 @@ def analyze_data_blocks_steps(df, blocks, group_col, keep_cols, settings,
     result, outcomes = yield from analyze_blocks_steps(
         df, blocks, group_col, keep_cols, settings, mode, name_col)
     st.session_state[f"_filter_outcomes_{mode}"] = outcomes
+    show_notices(outcomes)
     return result
 
 
@@ -3082,6 +3086,15 @@ def record_failed_attempt(signature, reason):
     st.session_state._export_attempt = {
         'signature': signature, 'time': when,
         'message': f"**No new ZIP was prepared** (run at {when}). {reason}"}
+
+
+def show_notices(outcomes):
+    """The calculation's own messages, e.g. outlier rejection skipped."""
+    for kind, text, skipped in outcomes.notices:
+        getattr(st, kind)(text)
+        if skipped:
+            with st.expander("See affected conditions (Participant : Condition)"):
+                st.dataframe(pd.DataFrame(skipped, columns=["Skipped Conditions"]), hide_index=True)
 
 
 def show_outcomes(outcomes_list, unit, container=st):
@@ -5604,6 +5617,11 @@ COUNTS_SPEC = {
     'measures': ["Count"], 'counts': True,
 }
 SUMMARY_SPECS = (AVERAGES_SPEC, SUMS_SPEC, COUNTS_SPEC)
+# Proportions has its own block layout; these are the parts its preview needs.
+PROPORTIONS_SPEC = {
+    'prefix': 'err', 'title': "Proportions",
+    'block_label': "Proportions block", 'busy': "Preparing proportions preview…",
+}
 
 
 def add_summary_block(blocks_key):
@@ -5989,43 +6007,68 @@ async def summary_tab(spec, name_tracker):
 
     st.button(" (+) Add New Analysis Block", key=f"{spec['prefix']}_add_btn",
               on_click=add_summary_block, args=(spec['blocks'],))
+    await preview_results(spec, configs, issues, notes, summary_steps)
+    return configs, issues, notes
+
+
+def summary_steps(configs):
+    """(results, outcomes list, funnels) for a summary-measure tab, like
+    proportions_steps."""
+    results, outcomes = yield from analyze_blocks_steps(
+        df_main_process, configs, actual_group_col, cols_to_export, glob_settings, mode="RT",
+        name_col=name_col, selection_cache=_unit_filter_cache)
+    funnel = st.session_state.get("_trial_funnel_RT")
+    return results, [outcomes], [funnel] if funnel else []
+
+
+async def preview_results(spec, configs, issues, notes, steps, mode="RT"):
+    """▶ Preview Results, and the tab's latest preview below it.
+
+    Any click that reruns the script (e.g. a preview in another tab) redraws
+    the page, so the preview is kept and drawn again until the data, the
+    preprocessing, the grouping, the reporting settings or this tab's
+    conditions change (output names included: the tabs share them)."""
     st.markdown("---")
     st.caption("Click 'Preview Results' to display the result below. Use 'Run Analysis & Prepare Downloads' in the sidebar to prepare the analysis ZIP.")
     blocked = bool(preprocessing_issues or issues)
     clicked = st.button("▶ Preview Results", key=f"{spec['prefix']}_preview_btn", disabled=blocked)
+    key = f"_preview_{spec['prefix']}"
+    signature = json.dumps([_pp_sig, cols_to_export, result_sort_cols, glob_settings, configs],
+                           default=str, sort_keys=True)
+    if clicked or blocked or st.session_state.get(key, {}).get('signature') != signature:
+        st.session_state.pop(key, None)
     if clicked and not blocked and configs:
         # stlite: same fast/fallback calculation with Paco-style Cancel.
         try:
-            res_df, outcomes = await run_with_progress(analyze_blocks_steps(
-                df_main_process, configs, actual_group_col, cols_to_export,
-                glob_settings, mode="RT", name_col=name_col, selection_cache=_unit_filter_cache),
-                f"cancel_{spec['prefix']}_preview", cancel_analysis, busy_message=spec['busy'])
+            res_df, outcomes, funnels = await run_with_progress(
+                steps(configs), f"cancel_{spec['prefix']}_preview", cancel_analysis, busy_message=spec['busy'])
         except MemoryError:
             st.error(OUT_OF_MEMORY)
         else:
-            outcomes.tab = spec['title']
-            outcomes.add_discovery(notes)
-            show_preview(res_df, outcomes, configs, "RT", spec['block_label'])
-    return configs, issues, notes
+            for item in outcomes:
+                item.tab = spec['title']
+            outcomes[0].add_discovery(notes)
+            names = [c['Condition_Name'] for c in configs]
+            failed_everywhere = {item['condition'] for o in outcomes for item in o.blocking()}
+            st.session_state[key] = {
+                'signature': signature, 'outcomes': outcomes, 'funnels': funnels,
+                # A table in which every result failed would only show blanks.
+                'table': None if failed_everywhere.issuperset(names)
+                         else arrange_results(res_df, cols_to_export, names, result_sort_cols)}
+    if key in st.session_state:
+        show_preview(st.session_state[key], mode, spec['block_label'])
 
 
-def show_preview(res_df, outcomes, configs, mode, block_label, funnels=None):
-    """The tab's results, the filter outcomes and the trial summary.
-    outcomes: one FilterOutcomes or a list (Proportions: one per data set,
-    with a trial summary each)."""
-    outcomes = outcomes if isinstance(outcomes, list) else [outcomes]
-    blocking = outcome_messages(outcomes, summary_unit)[0]
-    names = [c['Condition_Name'] for c in configs]
-    failed_everywhere = {item['condition'] for o in outcomes for item in o.blocking()}
-    # A table in which every result failed would only show blanks.
-    if not failed_everywhere.issuperset(names):
-        st.dataframe(arrange_results(res_df, cols_to_export, names, result_sort_cols), width="stretch")
-    show_outcomes(outcomes, summary_unit)
-    if funnels is None:
-        funnels = [f for f in [st.session_state.get(f"_trial_funnel_{mode}")] if f]
-    if not blocking:
-        for _funnel in funnels:
-            st.caption(funnel_summary(_funnel, mode, summary_unit, glob_settings['show_counts'], label=block_label))
+def show_preview(preview, mode, block_label):
+    """The tab's results, the calculation's messages and the trial summaries
+    (Proportions: one outcomes ledger and trial summary per data set)."""
+    for outcomes in preview['outcomes']:
+        show_notices(outcomes)
+    if preview['table'] is not None:
+        st.dataframe(preview['table'], width="stretch")
+    if not show_outcomes(preview['outcomes'], summary_unit):
+        for funnel in preview['funnels']:
+            st.caption(funnel_summary(funnel, mode, summary_unit, glob_settings['show_counts'], label=block_label))
 
 
 # Output names are unique across the whole analysis: the four tabs share one
@@ -6363,23 +6406,8 @@ with tab_err:
                     st.warning(issue)
 
     st.button(" (+) Add New Analysis Block", key="err_add_block", on_click=add_err_block)
-    st.markdown("---")
-    st.caption("Click 'Preview Results' to display the result below. Use 'Run Analysis & Prepare Downloads' in the sidebar to prepare the analysis ZIP.")
-    err_preview_blocked = bool(preprocessing_issues or err_issues)
-    err_preview_clicked = st.button("▶ Preview Results", key="err_preview_btn", disabled=err_preview_blocked)
-    if err_preview_clicked and not err_preview_blocked and err_preview_configs:
-        # stlite: same fast/fallback calculation with Paco-style Cancel.
-        try:
-            res_df, outcomes, funnels = await run_with_progress(proportions_steps(
-                err_preview_configs, glob_settings, _unit_filter_cache),
-                "cancel_err_preview", cancel_analysis, busy_message="Preparing proportions preview…")
-        except MemoryError:
-            st.error(OUT_OF_MEMORY)
-        else:
-            for _outcomes in outcomes:
-                _outcomes.tab = "Proportions"
-            outcomes[0].add_discovery(err_notes)
-            show_preview(res_df, outcomes, err_preview_configs, "Error", "Proportions block", funnels)
+    await preview_results(PROPORTIONS_SPEC, err_preview_configs, err_issues, err_notes,
+                          lambda configs: proportions_steps(configs, glob_settings, _unit_filter_cache), mode="Error")
 
 # --- SUMS AND COUNTS TABS ---
 with tab_sum:
@@ -6446,6 +6474,7 @@ if run_analysis_clicked and not export_issues:
                     _outcome_list = [_outcomes]
                 for _outcomes in _outcome_list:
                     _outcomes.tab = _tab
+                    show_notices(_outcomes)
                 _outcome_list[0].add_discovery(_notes)
                 tab_results.append(_result)
                 run_outcomes.extend(_outcome_list)

@@ -721,6 +721,7 @@ class FilterOutcomes:
         self.units = []
         self.conditions = {}      # name -> {'block', 'filter', 'errors_filter', 'stages'}
         self.discovery = []       # failures while listing conditions (before naming)
+        self.notices = []         # (kind, text, skipped conditions) to show with the results
 
     def set_units(self, units):
         self.units = list(units)
@@ -1350,9 +1351,8 @@ def analyze_vectorised_steps(ns, df, blocks, group_col, keep_cols, settings, mod
         skipped_items.extend(skipped_items_by_pid[i])
 
     if skipped_items:
-        st.warning(f"⚠️ Outlier rejection skipped for {len(skipped_items)} condition(s) due to insufficient data (N < 4).")
-        with st.expander("See affected conditions (Participant : Condition)"):
-            st.dataframe(pd.DataFrame(skipped_items, columns=["Skipped Conditions"]), hide_index=True)
+        outcomes.notices.append(("warning", f"⚠️ Outlier rejection skipped for {len(skipped_items)} condition(s) "
+                                 "due to insufficient data (N < 4).", skipped_items))
     if funnel_ok and funnel:
         # A unit whose filter failed in a block is left out of that block's
         # summary entirely, and the summary says how many were left out.

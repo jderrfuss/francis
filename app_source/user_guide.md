@@ -558,7 +558,7 @@ If the number of valid trials in a condition — after all filtering and outlier
 
 Once you have selected at least one grouping column and a dependent variable, a preview table appears showing the output column names Francis will produce and the filter logic used for each condition. Use this to verify that conditions are defined as intended before running the analysis.
 
-**▶ Preview Results** — runs the analysis in this tab and displays the results in a table below the blocks. Use this to check your analysis interactively. The full export (combined with the other analysis tabs) is prepared by clicking on the **Run Analysis & Prepare Downloads** button in the sidebar.
+**▶ Preview Results** — runs the analysis in this tab and displays the results in a table below the blocks. Use this to check your analysis interactively. The preview stays while you work in other tabs, and disappears when you change something that affects it (the data, preprocessing, sidebar settings or this tab's blocks); click the button again for up-to-date results. The full export (combined with the other analysis tabs) is prepared by clicking on the **Run Analysis & Prepare Downloads** button in the sidebar.
 
 Below the table, a summary for each block shows how many trials each step removed, for example *12,000 trials → error trials −840 (7.0%) → trial filter −608 (5.4%) → missing values −12 (0.1%) → outliers −212 (2.0%) → 10,328 analysed*, followed by the range per participant or file. Each percentage refers to the trials remaining before that step. For the counts per participant and condition, tick **Include trial counts and outlier limits** in the sidebar.
 
